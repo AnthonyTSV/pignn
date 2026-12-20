@@ -813,7 +813,9 @@ def test_boundary_layer():
     )
     return problem.get_problem()
 
-def ih_team_36_problem():
+def ih_team_36_problem(mesh_scale: float = 1.0):
+    """TEAM 36 thermal problem. ``mesh_scale`` < 1 refines the mesh: the workpiece, coil
+    and air element sizes are multiplied by it; the boundary-layer thicknesses are kept."""
     mm = 1e-3
     thicknesses = [
         0.04899417051926398 * mm,
@@ -834,9 +836,9 @@ def ih_team_36_problem():
             is_hollow=True,
             wall_thickness=3 * mm,
         ),
-        h_workpiece=5 * mm,
-        h_coil=8 * mm,
-        h_air=100 * mm,
+        h_workpiece=5 * mm * mesh_scale,
+        h_coil=8 * mm * mesh_scale,
+        h_air=100 * mm * mesh_scale,
         air_width=300 * mm,
         air_height_factor=2.0,
         workpiece_boundary_layer_thicknesses=thicknesses

@@ -233,7 +233,7 @@ plotter1.plot_steady_state(
     use_scientific_ticks=True,
     a_star=problem_1.A_star
 )
-plotter1.plot_relative_error(save_dir / "relative_error_1_coil.pdf", field_name="RelError")
+plotter1.plot_relative_error(save_dir / "relative_error_1_coil.pdf", field_name="RelError", a_star=100.0)
 
 plotter2 = VTKToPlotConverter(vtk_file_2_coil, last_time_step=0, val_range=(0, 1), has_time_data=False)
 plotter2.plot_steady_state(
@@ -245,4 +245,4 @@ plotter2.plot_steady_state(
     use_scientific_ticks=True,
     a_star=problem_2.A_star
 )
-plotter2.plot_relative_error(save_dir / "relative_error_2_coil.pdf", field_name="RelError")
+plotter2.plot_relative_error(save_dir / "relative_error_2_coil.pdf", field_name="RelError", a_star=100.0)

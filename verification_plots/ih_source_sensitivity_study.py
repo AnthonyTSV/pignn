@@ -491,6 +491,9 @@ def plot_temperature_over_time(
 
     temp_delta = max_temp_case - max_temp_reference
     n_steps = max_temp_case.shape[0]
+    with np.load(thermal_npz) as saved:
+        time_values = saved["time"] if "time" in saved.files else None
+    time, time_label = _time_axis(n_steps, time_values=time_values)
     line_idx = len(ax.lines)
     line_styles = ["-", "--", "-.", ":", (0, (3, 1, 1, 1)), (0, (5, 2))]
     markers = ["o", "s", "^", "D", "v", "P"]
@@ -505,8 +508,8 @@ def plot_temperature_over_time(
         "alpha": 0.95,
     }
 
-    (line,) = ax.plot(max_temp_case, label=label, **line_kwargs)
-    ax.set_ylabel(r"$T_{\max}$ [C]")
+    (line,) = ax.plot(time, max_temp_case, label=label, **line_kwargs)
+    ax.set_ylabel(r"$T_{\max}$ [$^\circ$C]")
     ax.legend(
         ncols=1,
         fontsize="small",
@@ -517,12 +520,13 @@ def plot_temperature_over_time(
 
     err_line_kwargs = {key: value for key, value in line_kwargs.items() if key != "color"}
     ax_err.plot(
+        time,
         temp_delta,
         color=line.get_color(),
         **err_line_kwargs,
     )
-    ax_err.set_xlabel("Time step")
-    ax_err.set_ylabel(r"$\Delta T_{\max}$ [C]")
+    ax_err.set_xlabel(time_label)
+    ax_err.set_ylabel(r"$\Delta T_{\max}$ [K]")
     ax_err.margins(y=0.15)
 
 
@@ -605,7 +609,9 @@ def read_data_and_plot(
             "Run with --run to generate the A-D study first."
         )
 
+    # Keep the thesis filename and export the paper figure from the same source.
     fig.savefig(plot_dir / "max_temperature_over_time_study.pdf", dpi=300)
+    fig.savefig(plot_dir / "four_case_temperature.pdf", dpi=300)
     fig_l2.savefig(plot_dir / "l2_error_over_time_study.pdf", dpi=300)
 
     saved_results = _load_saved_case_results(save_dir)

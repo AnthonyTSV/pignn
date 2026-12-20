@@ -14,6 +14,7 @@ try:
     from .meshgraphnet import MeshGraphNet
     from .fem_em import FEMSolverEM
     from .graph_creator_em import GraphCreatorEM
+    from .fast_physics import EMPrecondLoss, configure_runtime, make_lr_lambda, seed_everything
     from .containers import MeshConfig, MeshProblem, MeshProblemEM
     from .train_problems import (
         create_em_problem,
@@ -41,6 +42,7 @@ except ImportError:
     from meshgraphnet import MeshGraphNet
     from fem_em import FEMSolverEM
     from graph_creator_em import GraphCreatorEM
+    from fast_physics import EMPrecondLoss, configure_runtime, make_lr_lambda, seed_everything
     from containers import MeshConfig, MeshProblem, MeshProblemEM
     from train_problems import (
         create_em_problem,
@@ -95,6 +97,8 @@ class PIMGNTrainerEM:
         self.problems = problems
         self.config = config
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        # config["seed"]: fixes initialisation, shuffling and noise (None: unseeded).
+        seed_everything(config.get("seed"))
         self.enforce_axis_regularity = bool(
             config.get("enforce_axis_regularity", False)
         )
@@ -236,10 +240,10 @@ class PIMGNTrainerEM:
         self.model = MeshGraphNet(
             input_dim_node=input_dim_node,
             input_dim_edge=input_dim_edge,
-            hidden_dim=128,
+            hidden_dim=int(config.get("hidden_dim", 128)),
             output_dim=output_dim,
             input_dim_global=input_dim_global,
-            num_layers=12,
+            num_layers=int(config.get("num_layers", 12)),
             complex_em=self.is_complex,
             mixed_em=self.is_mixed,
         ).to(self.device)
@@ -247,12 +251,9 @@ class PIMGNTrainerEM:
         self.optimizer = optim.Adam(self.model.parameters(), lr=config["lr"])
         # Use a slow exponential decay so training does not hit the LR floor
         # within the first few hundred epochs on harder multi-mesh runs.
-        initial_lr = float(config["lr"])
-        min_lr = float(config.get("min_lr", 1e-5))
-        lr_decay = float(config.get("lr_decay", 0.9995))
+        # config["schedule"]: "exp" (paper, default), "cosine" or "constant".
         self.scheduler = optim.lr_scheduler.LambdaLR(
-            self.optimizer,
-            lr_lambda=lambda epoch: max(min_lr / initial_lr, lr_decay ** epoch)
+            self.optimizer, lr_lambda=make_lr_lambda(config)
         )
 
         # Training history
@@ -359,6 +360,22 @@ class PIMGNTrainerEM:
                 raise FileNotFoundError(message)
             print(f"{message}. Training will start from epoch 0.")
 
+        # GPU fast path: cached free-node graph on the device + split first Linear.
+        self.fast_path = bool(config.get("fast_path", True))
+        self._graph_cache = {}
+        configure_runtime(self.model, config, self.device)
+
+        # Physics loss norm: "mass" = ||r||^2_{M_L^-1} (paper), "precond" = r^T P r with
+        # P = (K_re + K_im)_ff^-1 (label-free, much better conditioned; complex A only).
+        self.em_loss = str(config.get("em_loss", "mass")).lower()
+        if self.em_loss not in {"mass", "precond"}:
+            raise ValueError("em_loss must be 'mass' or 'precond'.")
+        if self.em_loss == "precond" and (self.is_mixed or not self.is_complex):
+            raise NotImplementedError(
+                "em_loss='precond' is implemented for the complex A formulation only."
+            )
+        self._precond = {}
+
         # Generate ground truth for validation
         if config.get("generate_ground_truth_for_validation", False):
             print("Generating ground truth for validation...")
@@ -374,6 +391,75 @@ class PIMGNTrainerEM:
                 self.all_ground_truth.append(ground_truth)
         else:
             self.all_ground_truth = None
+
+    @staticmethod
+    def _graph_key(problem):
+        """Fingerprint of everything the EM graph is built from (cache invalidation)."""
+        parts = []
+        for name in (
+            "material_field", "mu_r_field", "sigma_field",
+            "current_density_field", "dirichlet_values_array",
+        ):
+            value = getattr(problem, name, None)
+            parts.append(
+                None if value is None
+                else hash(np.ascontiguousarray(np.asarray(value)).tobytes())
+            )
+        parts.append(getattr(problem, "kappa", None))
+        parts.append(getattr(problem, "normalized_current", None))
+        return tuple(parts)
+
+    def _free_graph(self, problem_idx):
+        """(free_data on device, node_mapping, aux) for a problem.
+
+        The EM graph does not depend on the prediction, so on the fast path it is built
+        once and reused until the problem's inputs change (fingerprinted).
+        """
+        problem = self.problems[problem_idx]
+        if hasattr(problem, "refresh_derived_quantities"):
+            problem.refresh_derived_quantities()
+        key = None
+        if self.fast_path:
+            key = self._graph_key(problem)
+            hit = self._graph_cache.get(problem_idx)
+            if hit is not None and hit[0] == key:
+                return hit[1]
+
+        graph_creator = self.all_graph_creators[problem_idx]
+        data, aux = graph_creator.create_graph(
+            A_current=None,
+            material_node_field=getattr(problem, "material_field", None),
+            mu_r_node_field=getattr(problem, "mu_r_field", None),
+            sigma_field=getattr(problem, "sigma_field", None),
+            current_density_field=getattr(problem, "current_density_field", None),
+            dirichlet_values=getattr(problem, "dirichlet_values_array", None),
+            omega=getattr(problem, "kappa", None),
+            current=getattr(problem, "normalized_current", None),
+        )
+        free_data, node_mapping, _ = graph_creator.create_free_node_subgraph(
+            data=data, aux=aux
+        )
+        free_data = free_data.to(self.device)
+        if key is not None:
+            node_mapping = {
+                k: (v.to(self.device) if torch.is_tensor(v) else v)
+                for k, v in node_mapping.items()
+            }
+            aux = dict(aux)
+            aux["dirichlet_mask"] = aux["dirichlet_mask"].to(self.device)
+        out = (free_data, node_mapping, aux)
+        if key is not None:
+            self._graph_cache[problem_idx] = (key, out)
+        return out
+
+    def _precond_for(self, problem_idx):
+        if problem_idx not in self._precond:
+            self._precond[problem_idx] = EMPrecondLoss(
+                self.all_fem_solvers[problem_idx],
+                self.device,
+                dense_limit=int(self.config.get("precond_dense_limit", 12000)),
+            )
+        return self._precond[problem_idx]
 
     def _apply_axis_regularized_ansatz(
         self,
@@ -523,10 +609,15 @@ class PIMGNTrainerEM:
                     else dirichlet_vals_float[dirichlet_mask]
                 )
                 prediction_full_Aimag[dirichlet_mask] = 0
-            residual = fem_solver.compute_complex_residual(
-                prediction_full_Areal,
-                prediction_full_Aimag,
-            )
+            if self.em_loss == "precond":
+                residual = self._precond_for(problem_idx)(
+                    prediction_full_Areal, prediction_full_Aimag
+                )
+            else:
+                residual = fem_solver.compute_complex_residual(
+                    prediction_full_Areal,
+                    prediction_full_Aimag,
+                )
         else:
             prediction_full_real = torch.zeros(
                 n_total, dtype=torch.float64, device=self.device
@@ -615,24 +706,7 @@ class PIMGNTrainerEM:
 
         for prob_idx in problem_indices:
             problem = self.problems[prob_idx]
-            graph_creator = self.all_graph_creators[prob_idx]
-
-            if hasattr(problem, "refresh_derived_quantities"):
-                problem.refresh_derived_quantities()
-
-            data, aux = graph_creator.create_graph(
-                A_current=None,
-                material_node_field=getattr(problem, "material_field", None),
-                mu_r_node_field=getattr(problem, "mu_r_field", None),
-                sigma_field=getattr(problem, "sigma_field", None),
-                current_density_field=getattr(problem, "current_density_field", None),
-                dirichlet_values=getattr(problem, "dirichlet_values_array", None),
-                omega=getattr(problem, "kappa", None),
-                current=getattr(problem, "normalized_current", None),
-            )
-            free_data, node_mapping, free_aux = graph_creator.create_free_node_subgraph(
-                data=data, aux=aux
-            )
+            free_data, node_mapping, aux = self._free_graph(prob_idx)
             free_data_list.append(free_data)
             per_problem_meta.append({
                 "prob_idx": prob_idx,
@@ -751,38 +825,11 @@ class PIMGNTrainerEM:
         # Use pre-created graph creator for this problem
         graph_creator = self.all_graph_creators[problem_idx]
 
-        # Get the values for this problem
-        if hasattr(problem, "refresh_derived_quantities"):
-            problem.refresh_derived_quantities()
-        dirichlet_vals = getattr(problem, "dirichlet_values_array", None)
-        material_field = getattr(problem, "material_field", None)
-        mu_r_field = getattr(problem, "mu_r_field", None)
-        sigma_field = getattr(problem, "sigma_field", None)
-        current_density_field = getattr(problem, "current_density_field", None)
-        kappa = getattr(problem, "kappa", None)
-        current = getattr(problem, "normalized_current", None)
-        # coil_node_mask = getattr(problem, "coil_node_mask", None)
-
         self.optimizer.zero_grad()
 
-        # Build full graph
-        data, aux = graph_creator.create_graph(
-            A_current=None,
-            material_node_field=material_field,
-            mu_r_node_field=mu_r_field,
-            sigma_field=sigma_field,
-            current_density_field=current_density_field,
-            dirichlet_values=dirichlet_vals,
-            omega=kappa,
-            current=current,
-            # coil_node_mask=coil_node_mask,
-        )
-
-        # Create free node subgraph (only non-Dirichlet nodes)
-        free_data, node_mapping, free_aux = graph_creator.create_free_node_subgraph(
-            data=data, aux=aux
-        )
-        free_data = free_data.to(self.device)
+        # Free-node graph (cached on the device on the fast path)
+        free_data, node_mapping, aux = self._free_graph(problem_idx)
+        dirichlet_vals = getattr(problem, "dirichlet_values_array", None)
 
         # Predict the unconstrained field A_tilde and enforce A = r_hat * A_tilde.
         prediction_free = self.model.forward(free_data)
@@ -1111,36 +1158,10 @@ class PIMGNTrainerEM:
         # Use pre-created graph creator for this problem
         graph_creator = self.all_graph_creators[problem_idx]
 
-        # Get the values for this problem
-        if hasattr(problem, "refresh_derived_quantities"):
-            problem.refresh_derived_quantities()
-        dirichlet_vals = getattr(problem, "dirichlet_values_array", None)
-        material_field = getattr(problem, "material_field", None)
-        mu_r_field = getattr(problem, "mu_r_field", None)
-        sigma_field = getattr(problem, "sigma_field", None)
-        current_density_field = getattr(problem, "current_density_field", None)
-        kappa = getattr(problem, "kappa", None)
-        current = getattr(problem, "normalized_current", None)
-        # coil_node_mask = getattr(problem, "coil_node_mask", None)
-
         with torch.no_grad():
-            # Build graph
-            data, aux = graph_creator.create_graph(
-                A_current=None,
-                material_node_field=material_field,
-                mu_r_node_field=mu_r_field,
-                sigma_field=sigma_field,
-                current_density_field=current_density_field,
-                dirichlet_values=dirichlet_vals,
-                omega=kappa,
-                current=current,
-                # coil_node_mask=coil_node_mask,
-            )
-
-            free_graph, node_mapping, free_aux = (
-                graph_creator.create_free_node_subgraph(data, aux)
-            )
-            free_data = free_graph.to(self.device)
+            # Free-node graph (cached on the device on the fast path)
+            free_data, node_mapping, aux = self._free_graph(problem_idx)
+            dirichlet_vals = getattr(problem, "dirichlet_values_array", None)
 
             # Predict the unconstrained field A_tilde and enforce A = r_hat * A_tilde.
             prediction_free = self.model.forward(free_data)

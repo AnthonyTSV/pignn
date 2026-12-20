@@ -62,7 +62,7 @@ def get_total_deposited_power(a, em_solution, mesh):
 
     # Integrate over the material region object
     workpiece_region = mesh.Materials("mat_workpiece")
-    q_total = ng.Integrate(heat_source_gf, mesh, definedon=workpiece_region) * 2 * math.pi
+    q_total = ng.Integrate(heat_source_gf * ng.x, mesh, definedon=workpiece_region) * 2 * math.pi
     return q_total
 
 def total_deposited_power():

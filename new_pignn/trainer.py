@@ -16,12 +16,20 @@ try:
     from .fem import FEMSolver
     from .graph_creator import GraphCreator
     from .containers import TimeConfig, MeshConfig, MeshProblem
+    from .fast_physics import (
+        FastThermalResidual, ThermalGraphCache, configure_runtime,
+        make_lr_lambda, seed_everything,
+    )
 except ImportError:
     from logger import TrainingLogger
     from meshgraphnet import MeshGraphNet
     from fem import FEMSolver
     from graph_creator import GraphCreator
     from containers import TimeConfig, MeshConfig, MeshProblem
+    from fast_physics import (
+        FastThermalResidual, ThermalGraphCache, configure_runtime,
+        make_lr_lambda, seed_everything,
+    )
 from torch_geometric.data import Data, Batch
 
 
@@ -83,6 +91,8 @@ class PIMGNTrainer:
         self.problems = problems
         self.config = config
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        # config["seed"]: fixes initialisation, shuffling and noise (None: unseeded).
+        seed_everything(config.get("seed"))
         training_mode = config.get("training_mode", None)
         if training_mode is not None:
             mode = str(training_mode).lower().replace("-", "_")
@@ -217,20 +227,17 @@ class PIMGNTrainer:
         self.model = MeshGraphNet(
             input_dim_node=input_dim_node,
             input_dim_edge=input_dim_edge,
-            hidden_dim=128,
+            hidden_dim=int(config.get("hidden_dim", 128)),
             output_dim=output_dim,
-            num_layers=12,
+            num_layers=int(config.get("num_layers", 12)),
         ).to(self.device)
 
         self.optimizer = optim.Adam(self.model.parameters(), lr=config["lr"])
         # Use a slow exponential decay so training does not hit the LR floor
         # within the first few hundred epochs on harder multi-mesh runs.
-        initial_lr = float(config["lr"])
-        min_lr = float(config.get("min_lr", 1e-5))
-        lr_decay = float(config.get("lr_decay", 0.9995))
+        # config["schedule"]: "exp" (paper, default), "cosine" or "constant".
         self.scheduler = optim.lr_scheduler.LambdaLR(
-            self.optimizer,
-            lr_lambda=lambda epoch: max(min_lr / initial_lr, lr_decay ** epoch)
+            self.optimizer, lr_lambda=make_lr_lambda(config)
         )
 
 
@@ -284,6 +291,12 @@ class PIMGNTrainer:
                 f"Resume checkpoint not found: {resume_from}. "
                 "Training will start from epoch 0."
             )
+
+        # GPU fast path (graph cache, batched GPU physics loss, split first Linear).
+        # Exact reformulation of the reference path; verified per problem on first use.
+        self.fast_path = bool(config.get("fast_path", True))
+        self._fast = {}
+        configure_runtime(self.model, config, self.device)
 
         # Generate ground truth for validation
         if config.get("generate_ground_truth_for_validation", False):
@@ -377,7 +390,151 @@ class PIMGNTrainer:
         else:
             return graph_creator.create_free_node_subgraph(data=data, aux=aux)
 
+    # ------------------------------------------------------------------
+    # GPU fast path
+    # ------------------------------------------------------------------
+    @property
+    def last_residuals(self):
+        value = self.__dict__.get("_last_residuals")
+        if torch.is_tensor(value):  # converted lazily: avoids a GPU sync per step
+            value = value.cpu().numpy()
+            self.__dict__["_last_residuals"] = value
+        return value
+
+    @last_residuals.setter
+    def last_residuals(self, value):
+        self.__dict__["_last_residuals"] = value
+
+    def _build_graph_reference(self, problem_idx, T_current, t_scalar):
+        """Full graph exactly as the reference train_step builds it (CPU, NumPy input)."""
+        problem = self.problems[problem_idx]
+        k_table = getattr(problem, "k_table", None)
+        material_field = (
+            k_table.evaluate_array(T_current)
+            if k_table is not None
+            else getattr(problem, "material_field", None)
+        )
+        return self.all_graph_creators[problem_idx].create_graph(
+            T_current=T_current,
+            t_scalar=t_scalar,
+            material_node_field=material_field,
+            neumann_values=getattr(problem, "neumann_values_array", None),
+            dirichlet_values=getattr(problem, "dirichlet_values_array", None),
+            robin_values=getattr(problem, "robin_values_array", None),
+            source_values=getattr(problem, "source_function", None),
+            k_table_ref_values=getattr(problem, "k_table_ref_values", None),
+        )
+
+    def _fast_for(self, problem_idx):
+        """(ThermalGraphCache, FastThermalResidual | None) for a problem, or None."""
+        if not self.fast_path:
+            return None
+        if problem_idx not in self._fast:
+            try:
+                cache = ThermalGraphCache(self, problem_idx)
+                loss = None
+                if self.use_physics_loss:
+                    loss = FastThermalResidual(
+                        self.all_fem_solvers[problem_idx],
+                        self.problems[problem_idx],
+                        self.device,
+                    )
+                if self.config.get("verify_fast_path", True):
+                    self._verify_fast_path(problem_idx, cache, loss)
+                self._fast[problem_idx] = (cache, loss)
+            except Exception as exc:  # fall back rather than train on a wrong path
+                print(
+                    f"[fast path] problem {problem_idx}: disabled ({exc}); "
+                    "using the reference path."
+                )
+                self._fast[problem_idx] = None
+        return self._fast[problem_idx]
+
+    def _verify_fast_path(self, problem_idx, cache, fast_loss, rtol=1e-6):
+        """Compare graph features and loss with the reference path on a random state."""
+        problem = self.problems[problem_idx]
+        rng = np.random.default_rng(1234)
+        k_table = getattr(problem, "k_table", None)
+        T0 = np.asarray(problem.initial_condition, dtype=np.float64)
+        if k_table is not None:
+            lo, hi = float(k_table.args[0]), float(k_table.args[-1])
+            T_test = rng.uniform(lo, hi, size=T0.shape)
+        else:
+            T_test = T0 + 50.0 * rng.random(T0.shape)
+        T_test = T_test.astype(np.float32).astype(np.float64)
+
+        data, aux = self._build_graph_reference(problem_idx, T_test, 0.0)
+        ref, nm, _ = self._create_subgraph(
+            self.all_graph_creators[problem_idx], data, aux, problem_idx
+        )
+        fast = cache.graph(cache.as_state(T_test))
+        if not torch.equal(ref.edge_index.to(self.device), fast.edge_index):
+            raise RuntimeError("cached edge_index differs from the reference graph")
+        for name, a, b in (("node", ref.x, fast.x), ("edge", ref.edge_attr, fast.edge_attr)):
+            a = a.to(self.device)
+            if not torch.allclose(a, b, rtol=1e-5, atol=1e-5):
+                raise RuntimeError(
+                    f"cached {name} features differ (max {float((a - b).abs().max()):.2e})"
+                )
+
+        if fast_loss is None:
+            return
+        f2o = cache.f2o
+        T_t = torch.tensor(T_test, dtype=torch.float64, device=self.device)
+        pred = (
+            T_t[f2o][:, None]
+            + torch.tensor(
+                rng.normal(0.0, 5.0, size=(len(f2o), self.time_window)),
+                dtype=torch.float64, device=self.device,
+            )
+        ).float()
+        with torch.no_grad():
+            l_ref = self._physics_loss_reference(
+                pred, T_t, problem.time_config.dt, problem_idx, aux, nm
+            )
+            l_fast = fast_loss.loss(pred, T_t, f2o)
+        rel = float((l_fast - l_ref).abs() / l_ref.abs().clamp_min(1e-300))
+        if not rel < rtol:
+            raise RuntimeError(f"GPU physics loss differs from reference (rel {rel:.2e})")
+        print(f"[fast path] problem {problem_idx}: verified (loss rel. diff {rel:.1e})")
+
     def compute_physics_informed_loss(
+        self,
+        predictions_bundled_free,
+        t_current,
+        dt,
+        problem_idx,
+        aux=None,
+        node_mapping=None,
+        start_time: float = 0.0,
+    ):
+        """Physics loss for one bundle; GPU fast path when available, else reference."""
+        fast = self._fast_for(problem_idx)
+        if fast is not None and fast[1] is not None:
+            fast_loss = fast[1]
+            t_cur = (
+                t_current
+                if torch.is_tensor(t_current)
+                else torch.as_tensor(np.asarray(t_current), device=self.device)
+            )
+            loss = fast_loss.loss(
+                predictions_bundled_free,
+                t_cur,
+                node_mapping["free_to_original"].to(self.device),
+            )
+            self.last_residuals = fast_loss.last_residual_sq
+            return loss
+        return self._physics_loss_reference(
+            predictions_bundled_free,
+            t_current,
+            dt,
+            problem_idx,
+            aux,
+            node_mapping,
+            start_time=start_time,
+        )
+
+    def _physics_loss_reference(
         self,
         predictions_bundled_free,
         t_current,
@@ -479,7 +636,13 @@ class PIMGNTrainer:
         """
         Compute configured temporal bundling loss and update the model.
         Returns the scalar loss value, next full state, and bundled predictions.
+        (On the GPU fast path the state and predictions are returned as tensors.)
         """
+        fast = self._fast_for(problem_idx)
+        if fast is not None:
+            return self._train_step_fast(
+                fast[0], t_current, current_time, problem_idx, ground_truth, data_weight
+            )
         problem: MeshProblem = self.problems[problem_idx]
 
         # Use pre-created graph creator for this problem
@@ -587,6 +750,89 @@ class PIMGNTrainer:
 
         return total_loss.item(), next_state_full, predictions_bundled_np
 
+    def _train_step_fast(
+        self, cache, t_current, current_time, problem_idx, ground_truth, data_weight
+    ):
+        """train_step on the GPU fast path: same loss, no CPU graph build or NGSolve."""
+        problem = self.problems[problem_idx]
+        self.optimizer.zero_grad()
+        T = cache.as_state(t_current)
+        # Noise injection (paper Sec. 2.4): only the graph input is perturbed.
+        T_graph = T + self.noise_sigma * torch.randn_like(T)
+        predictions_bundled_free = self.model.forward(cache.graph(T_graph))
+
+        dt = problem.time_config.dt
+        physics_loss = torch.tensor(0.0, device=self.device, dtype=torch.float64)
+        if self.use_physics_loss:
+            physics_loss = self.compute_physics_informed_loss(
+                predictions_bundled_free, T, dt, problem_idx,
+                cache.aux, cache.node_mapping, start_time=float(current_time),
+            )
+        data_loss = torch.tensor(0.0, device=self.device, dtype=torch.float64)
+        if self.use_data_loss:
+            data_loss = self._compute_data_supervision_loss(
+                predictions_bundled_free, ground_truth, cache.node_mapping,
+                current_time=float(current_time), dt=dt,
+            )
+            self._last_data_loss = data_loss.item()
+        else:
+            self._last_data_loss = 0.0
+
+        total_loss = self.physics_weight * physics_loss + data_weight * data_loss
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self.optimizer.step()
+
+        pred = predictions_bundled_free.detach()
+        next_state = cache.full_state(pred[:, -1], reset_outside_wp=True)
+        return total_loss.item(), next_state, pred
+
+    def _train_step_batched_fast(self, problem_data, ground_truths, data_weight):
+        caches = [self._fast_for(pd["problem_idx"])[0] for pd in problem_data]
+        self.optimizer.zero_grad()
+        graphs, states = [], []
+        for pd, cache in zip(problem_data, caches):
+            T = cache.as_state(pd["t_current"])
+            states.append(T)
+            graphs.append(cache.graph(T + self.noise_sigma * torch.randn_like(T)))
+        batched = Batch.from_data_list(graphs)
+        batched_prediction = self.model.forward(batched)
+        ptr = batched.ptr
+
+        total_loss = torch.tensor(0.0, device=self.device, dtype=torch.float64)
+        total_loss_data = 0.0
+        next_states = {}
+        for i, (pd, cache, T) in enumerate(zip(problem_data, caches, states)):
+            problem_idx = pd["problem_idx"]
+            current_time = pd["current_time"]
+            dt = self.problems[problem_idx].time_config.dt
+            pred = batched_prediction[ptr[i] : ptr[i + 1]]
+            physics_loss = torch.tensor(0.0, device=self.device, dtype=torch.float64)
+            if self.use_physics_loss:
+                physics_loss = self.compute_physics_informed_loss(
+                    pred, T, dt, problem_idx, cache.aux, cache.node_mapping,
+                    start_time=float(current_time),
+                )
+            data_loss = torch.tensor(0.0, device=self.device, dtype=torch.float64)
+            if self.use_data_loss:
+                gt = ground_truths.get(problem_idx) if ground_truths else None
+                data_loss = self._compute_data_supervision_loss(
+                    pred, gt, cache.node_mapping,
+                    current_time=float(current_time), dt=dt,
+                )
+                total_loss_data += data_loss.item()
+            total_loss = total_loss + self.physics_weight * physics_loss + data_weight * data_loss
+            p = pred.detach()
+            next_states[problem_idx] = (cache.full_state(p[:, -1], reset_outside_wp=True), p)
+
+        n_batch = len(problem_data)
+        total_loss = total_loss / n_batch
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self.optimizer.step()
+        self._last_data_loss = total_loss_data / n_batch
+        return total_loss.item(), next_states
+
     def train_step_batched(
         self,
         problem_data: List[dict],
@@ -608,6 +854,8 @@ class PIMGNTrainer:
         Returns:
             Tuple of (avg_loss_value, dict of {prob_idx: (next_state_full, predictions_bundled_np)})
         """
+        if all(self._fast_for(pd["problem_idx"]) is not None for pd in problem_data):
+            return self._train_step_batched_fast(problem_data, ground_truths, data_weight)
         self.optimizer.zero_grad()
 
         # ---- Build per-problem free-node graphs ----
@@ -1040,6 +1288,10 @@ class PIMGNTrainer:
         if n_steps is None:
             n_steps = len(problem.time_config.time_steps_export)
 
+        fast = self._fast_for(problem_idx)
+        if fast is not None:
+            return self._rollout_fast(fast[0], problem, n_steps)
+
         time_steps = problem.time_config.time_steps
         time_steps_bundled = np.array_split(
             time_steps, len(time_steps) // self.time_window
@@ -1122,6 +1374,22 @@ class PIMGNTrainer:
                 # Move forward to the next batch
                 step_idx += 1
 
+        return predictions[:n_steps]
+
+    @torch.no_grad()
+    def _rollout_fast(self, cache, problem, n_steps):
+        """Rollout with the state kept on the GPU; one device-to-host copy at the end."""
+        time_steps = problem.time_config.time_steps
+        bundles = np.array_split(time_steps, len(time_steps) // self.time_window)
+        T = cache.as_state(problem.initial_condition)
+        chunks = []
+        for batch_times in bundles:
+            pred = self.model.forward(cache.graph(T))  # [n_free, w]
+            full = cache.full_state(pred[:, : len(batch_times)], reset_outside_wp=False)
+            chunks.append(full.T)  # [w, n_nodes]
+            T = full[:, -1]
+        states = torch.cat(chunks, dim=0).cpu().numpy() if chunks else []
+        predictions = [problem.initial_condition.copy()] + list(states)
         return predictions[:n_steps]
 
     def evaluate_with_ground_truth(self, problem_indices=None):

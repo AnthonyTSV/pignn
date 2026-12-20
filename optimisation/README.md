@@ -1,0 +1,95 @@
+# Optimisation prototypes (COMPEL revision)
+
+Standalone prototypes. They read the existing problems and checkpoints and do not modify the
+trainers. Run from the repository root, for example `python optimisation/compare_thermal_loss.py`.
+Outputs go to `optimisation/out/`.
+
+| File | What it does | Measured on RTX 3050 laptop |
+| --- | --- | --- |
+| `fast_mgn.py` | Exact rewrite of `MeshGraphNet` inference. The first edge `Linear(concat[x_s, x_r, e, g])` is split into per-node projections plus a gather. The graph is static on the GPU, with optional CUDA-graph capture. Same weights, no retraining. | EM forward 55 → 40 ms, output difference 7e-7 |
+| `gpu_assembly.py` | Differentiable GPU assembly of the axisymmetric K(T) for a k(T) table (P1 triangles with centroid rule, bilinear quads with 2×2 Gauss, as NGSolve does). | Matches NGSolve K(T) to 4e-15 |
+| `fast_thermal_residual.py` | Batched drop-in for `PIMGNTrainer.compute_physics_informed_loss`: mass, K(T), Robin, source, radiation and Jacobi scaling for all bundle steps at once, all on the GPU. | Loss 1168 → 6 ms per window, value matches to 9e-8 |
+| `compare_thermal_loss.py` | Checks the value, gradient and timing of the fast thermal loss against the trainer's loss. | |
+| `em_loss_experiment.py` | Trains the TEAM 36 EM model from scratch with `--loss mass` (paper) or `--loss precond` (r^T P r, P = (K_re + K_im)^-1) and logs the error against an exact sparse solve. | see revision page |
+| `bench_train_step.py` | Forward+backward timing: original vs exact split, fp32 / TF32 / bf16 / torch.compile. `python optimisation/bench_train_step.py thermal` or `em`. | |
+| `scaling_fem.py` | EM FEM time against mesh size on the TEAM geometry (full solve and factorisation alone). | 2.6k → 33k nodes: 0.17 → 1.39 s (factorisation 7 → 85 ms) |
+
+## Integrated into the trainers (branch `revisions`)
+
+The speed-ups now live in `new_pignn/` and are switched by the trainer config:
+
+| Config key | Default | Effect |
+| --- | --- | --- |
+| `fast_path` | `True` | Thermal: graph built once and only T, k(T) and edge ΔT updated on the GPU; batched GPU physics loss (`new_pignn/fast_physics.py`); state kept on the GPU in training and rollout. EM: free-node graph cached on the GPU (rebuilt if the problem's inputs change). Both: exact split of the first edge/node Linear. `False` restores the original code path. |
+| `verify_fast_path` | `True` | On first use of each problem, compares the cached graph features and the GPU loss with the reference implementation; falls back to the reference path with a message if they disagree. |
+| `compile` | `False` | `torch.compile` of the tensor forward pass (`dynamic=True`). First steps are slow while it compiles. |
+| `tf32` | `False` | TF32 matmuls on Ampere or newer GPUs. The setting applies to the whole process; each trainer sets it from its own config. Over the 250-step TEAM rollout it moves T by up to 2.6 °C (0.2 %), so leave it off for evaluation and timing tables. |
+| `em_loss` | `"mass"` | `"precond"` uses the preconditioned loss r^T P r with P = (K_re + K_im)_ff^-1 (complex A only). This changes the method, so it is opt-in. |
+| `precond_dense_limit` | `12000` | Above this many free DOFs, P is applied with a sparse CPU factorisation in place of a dense GPU inverse. |
+
+Not identical to the old path:
+- the noise for the graph input now comes from `torch.randn`, not `np.random`;
+- the thermal loss gradient includes the dK/dT term (gradient cosine 0.99998 against the old gradient);
+- `train_step` returns the next state and the predictions as GPU tensors when the fast path is active.
+
+`python optimisation/verify_integration.py [thermal|em] [--compile] [--tf32]` checks the fast path against
+the reference path on the TEAM 36 checkpoints and times both. RTX 3050 laptop results:
+
+| | Reference | Fast path | Fast path + compile |
+| --- | --- | --- | --- |
+| Thermal training window (10 steps) | 610–630 ms | 92–93 ms | 71 ms |
+| Thermal rollout (250 steps) | 1.19–1.22 s | 0.82–0.85 s | 0.51 s |
+| EM training step | 420–436 ms | 105–107 ms | 90 ms (precond) |
+| EM prediction | 165–177 ms | 39–41 ms | 24 ms |
+| Aluminium thermal training window | 176 ms | 79 ms | |
+
+Agreement with the reference path:
+- **Thermal loss:** matches to 2.5e-15.
+- **Thermal rollout:** 250 steps agree to 0.05–0.08 °C (peak 1160 °C). Two runs of the reference path differ from each other by 0.01 °C (non-deterministic GPU atomics).
+- **EM prediction:** matches to 5e-7 relative.
+- **EM gradients:** cosine 1.000000.
+
+## Revision runs (`run_revision.py`, `revision_queue.sh`)
+
+New trainer config keys (both trainers; defaults reproduce the paper):
+
+| Config key | Default | Effect |
+| --- | --- | --- |
+| `seed` | `None` | Seeds Python, NumPy and torch before the model is built: same initialisation, shuffling and noise. GPU atomics still make runs drift slightly apart. |
+| `hidden_dim`, `num_layers` | `128`, `12` | MeshGraphNet width and number of message-passing layers. |
+| `schedule` | `"exp"` | `"exp"`: `max(min_lr/lr, lr_decay**epoch)` (paper). `"cosine"`: lr → `min_lr` over `schedule_epochs` (default `epochs`), optional `warmup_epochs`. `"constant"`. |
+
+`run_revision.py` holds the experiments as named, resumable job lists. Outputs go to
+`results/revision/<experiment>/<job>/` (`log.txt`, `training_log.json`, checkpoint,
+`summary.json`); set `REVISION_OUT` to write elsewhere.
+
+| Experiment | Jobs | Answers | What it does |
+| --- | --- | --- | --- |
+| `gate` | 24 | R1.3, R2.2 | {aluminium, TEAM} × {mass, precond} loss × {exp, cosine} × 3 seeds, 10k epochs |
+| `param_em` | 1 | R1.6 | Parametric EM on the 4×4 (I, f) grid at μr = 100. The published (I, f) EM model is μr = 1 on different meshes, so it cannot drive the parametric thermal model. |
+| `heldout` | 8 | R1.6 | EM surrogate → nodal Q → thermal surrogate vs the FEM chain at 1 training, 5 interior and 2 extrapolated (I, f) points; also the thermal surrogate driven by FEM Q |
+| `scaling` | 14 | R2.3 | Epoch time, prediction time, peak GPU memory and FEM time, EM and thermal TEAM, mesh scale 1.0 → 0.13; OOM is recorded, not fatal; always one job at a time |
+| `coarse2fine` | 8 | R2.4 | Paper TEAM checkpoints (or `--em-ckpt` / `--thermal-ckpt`) on meshes refined by 0.7, 0.5, 0.35 |
+| `ablation` | 8 | R1.3 | Aluminium EM, layers {4, 8, 12, 16} × width {64, 128} |
+| `thermal_team` | 1 | R2.2 | TEAM thermal from scratch on the fast path (paper run: 72.5 h) |
+
+```bash
+python optimisation/run_revision.py list [experiment]
+python optimisation/run_revision.py run gate --workers 4 [--only team_precond] [--epochs N] [--dry-run]
+python optimisation/run_revision.py summary gate       # mean ± std over seeds, epochs to 3 %
+bash optimisation/revision_queue.sh 1                  # night 1; then stage 2 after reading the gate
+```
+
+Training runs use `torch.compile` by default (`--no-compile`); TF32 is off unless `--tf32`.
+
+## Original integration notes (now implemented)
+
+1. **Graph caching:** build `free_data` once per problem in `PIMGNTrainerEM.__init__`. In the thermal
+   trainer, update only the temperature column (`x[:, 4]`), the k(T) columns and the edge ΔT column on the GPU.
+2. **Thermal loss:** construct `FastThermalResidual(fem, problem)` once per problem. Call
+   `.loss(pred_free, T_current_full, free_to_original, n_nodes)` in place of
+   `compute_physics_informed_loss`, and keep the rollout state as a GPU tensor between windows.
+3. **EM loss:** precompute `P` (dense Cholesky inverse in 2D; an AMG V-cycle in 3D) from a reference
+   operator, then use `(r_re @ P @ r_re + r_im @ P @ r_im) / n_free`.
+4. **Schedule:** the decay of 0.9995 is per epoch and reaches the 1e-5 floor at epoch 9,208.
+   Fit the schedule to the epoch budget, or decay on loss plateau.

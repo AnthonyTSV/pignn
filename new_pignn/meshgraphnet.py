@@ -33,9 +33,12 @@ class MeshGraphNetLayer(MessagePassing):
     Simplified version that works with standard graph structures from GraphCreator.
     """
 
-    def __init__(self, hidden_dim: int, aggr: str = "sum"):
+    def __init__(self, hidden_dim: int, aggr: str = "sum", split_first_linear: bool = True):
         super(MeshGraphNetLayer, self).__init__()
         self.aggr = aggr  # sum, mean, max
+        # Evaluate the first edge/node Linear in split form (exact, ~3x cheaper).
+        # Not a parameter, so it does not change the state_dict.
+        self.split_first_linear = split_first_linear
 
         # Edge MLP: [x_sender, x_receiver, x_edge, g] -> delta_edge (128)
         self.edge_mlp = mlp_2layer(in_dim=hidden_dim * 4, out_dim=hidden_dim)
@@ -54,6 +57,12 @@ class MeshGraphNetLayer(MessagePassing):
         edge_index: torch.Tensor,  # [2, E]
         batch: Optional[torch.Tensor],  # [N]
     ):
+        if getattr(self, "split_first_linear", True):
+            return self._forward_split(x_v, x_e, g, edge_index, batch)
+        return self._forward_concat(x_v, x_e, g, edge_index, batch)
+
+    def _forward_concat(self, x_v, x_e, g, edge_index, batch):
+        """Original formulation: the edge MLP sees concat[x_s, x_r, x_e, g] per edge."""
         # ---- Edge update ----
         senders, receivers = edge_index[0], edge_index[1]
         # Use receiver's graph id to index the corresponding global
@@ -94,6 +103,60 @@ class MeshGraphNetLayer(MessagePassing):
         g_input = torch.cat([mean_nodes, mean_edges, g], dim=-1)  # [B, 384]
         delta_g = self.global_mlp(g_input)  # [B, 128]
         g = g + delta_g  # residual
+
+        return x_v, x_e, g
+
+    def _forward_split(self, x_v, x_e, g, edge_index, batch):
+        """Same function as ``_forward_concat``, evaluated in a cheaper order.
+
+        The first Linear of the edge MLP acts on concat[x_s, x_r, x_e, g]. Splitting its
+        weight W = [W_s | W_r | W_e | W_g] gives
+            W concat[x_s, x_r, x_e, g] = (x W_s^T)[s] + (x W_r^T)[r] + x_e W_e^T + g W_g^T,
+        so the sender/receiver/global projections are computed once per node (or graph)
+        and gathered, instead of building and multiplying an [E, 4H] tensor. The node MLP
+        is split the same way. The parameters are the same tensors, so checkpoints, the
+        optimiser state and gradients are unchanged; outputs agree to float rounding.
+        """
+        H = x_v.size(1)
+        senders, receivers = edge_index[0], edge_index[1]
+
+        lin_e = self.edge_mlp[0]
+        W = lin_e.weight
+        # sr[:, :H] = x W_s^T and sr[:, H:] = x W_r^T, in one [N, 2H] matmul
+        sr = x_v @ torch.cat([W[:, :H], W[:, H : 2 * H]], dim=0).T
+        g_term = g @ W[:, 3 * H :].T + lin_e.bias  # [B, H]
+
+        lin_n = self.node_mlp[0]
+        Wn = lin_n.weight
+        gn_term = g @ Wn[:, 2 * H :].T + lin_n.bias  # [B, H]
+
+        if batch is None:
+            g_e = g_term  # broadcasts over edges
+            g_v = gn_term
+        else:
+            edge_batch = batch[receivers]
+            g_e = g_term[edge_batch]
+            g_v = gn_term[batch]
+
+        h = sr[senders, :H] + sr[receivers, H:] + x_e @ W[:, 2 * H : 3 * H].T + g_e
+        x_e = x_e + self.edge_mlp[3](self.edge_mlp[2](self.edge_mlp[1](h)))
+
+        aggr_msgs = scatter(
+            x_e, receivers, dim=0, dim_size=x_v.size(0), reduce=self.aggr
+        )
+        hn = x_v @ Wn[:, :H].T + aggr_msgs @ Wn[:, H : 2 * H].T + g_v
+        x_v = x_v + self.node_mlp[3](self.node_mlp[2](self.node_mlp[1](hn)))
+
+        if batch is None:
+            mean_nodes = x_v.mean(dim=0, keepdim=True)
+            mean_edges = x_e.mean(dim=0, keepdim=True)
+        else:
+            B = g.size(0)
+            mean_nodes = scatter(x_v, batch, dim=0, dim_size=B, reduce="mean")
+            mean_edges = scatter(x_e, edge_batch, dim=0, dim_size=B, reduce="mean")
+
+        g_input = torch.cat([mean_nodes, mean_edges, g], dim=-1)
+        g = g + self.global_mlp(g_input)
 
         return x_v, x_e, g
 
@@ -143,6 +206,8 @@ class MeshGraphNet(nn.Module):
         self.complex_em = complex_em
         self.mixed_em = mixed_em
         self._build_output_head()
+        # torch.compile'd forward_tensors (see enable_compile); kept out of the module tree
+        object.__setattr__(self, "_compiled_forward", None)
 
     def _build_output_head(self):
         """
@@ -264,43 +329,67 @@ class MeshGraphNet(nn.Module):
         Returns:
             [N, time_window] predictions for each node
         """
-        x: torch.Tensor = self.node_encoder(data.x)  # [N, 128]
-        e: torch.Tensor = self.edge_encoder(data.edge_attr)  # [E, 128]
-
         batch = getattr(data, "batch", None)
         if batch is None:
             B = 1
         else:
-            B = int(batch.max().item()) + 1
+            num_graphs = getattr(data, "num_graphs", None)
+            B = int(num_graphs) if num_graphs is not None else int(batch.max().item()) + 1
 
-        # Prepare global inputs
         g_in = None
         if self.has_global_in:
             g_in = getattr(data, "global_attr", None)
             if g_in is None:
                 # If not provided, use zeros to preserve interface
-                g_in = x.new_zeros((B, self.global_encoder[0].in_features))
+                g_in = data.x.new_zeros((B, self.global_encoder[0].in_features))
             # Ensure g_in is 2D [B, input_dim_global]
             if g_in.dim() == 1:
                 g_in = g_in.unsqueeze(0)
+
+        fn = getattr(self, "_compiled_forward", None) or self.forward_tensors
+        return fn(data.x, data.edge_attr, data.edge_index, g_in, batch, B)
+
+    def enable_compile(self, **compile_kwargs):
+        """Run ``forward_tensors`` through torch.compile (opt-in; first call compiles).
+
+        ``dynamic=True`` by default so one compiled graph serves meshes of any size.
+        """
+        compile_kwargs.setdefault("dynamic", True)
+        object.__setattr__(
+            self, "_compiled_forward", torch.compile(self.forward_tensors, **compile_kwargs)
+        )
+        return self
+
+    def forward_tensors(
+        self,
+        x_in: torch.Tensor,
+        edge_attr: torch.Tensor,
+        edge_index: torch.Tensor,
+        g_in: Optional[torch.Tensor] = None,
+        batch: Optional[torch.Tensor] = None,
+        B: int = 1,
+    ) -> torch.Tensor:
+        """Tensor-only forward pass (what ``forward(data)`` calls); compile-friendly."""
+        x: torch.Tensor = self.node_encoder(x_in)  # [N, 128]
+        e: torch.Tensor = self.edge_encoder(edge_attr)  # [E, 128]
+
+        if self.has_global_in:
             g = self.global_encoder(g_in)  # [B, 128]
         else:
             g = x.new_zeros((B, self.hidden_dim))
 
         # Processor stack
         for layer in self.gnn_layers:
-            x, e, g = layer(x, e, g, data.edge_index, batch)
+            x, e, g = layer(x, e, g, edge_index, batch)
 
         # Temporal bundling / decoding
         if self.use_cnn:
             out = self.output_head(x.unsqueeze(1)).squeeze(1)  # [N, T]
-            T_current = data.x[:, 4:5]
+            T_current = x_in[:, 4:5]
             out = T_current + out # Predicting deltas from current T to help with learning
         else:
             if self.complex_em:
                 out = self.output_head(x)  # [N, 2] -> (A_real, A_imag)
-                # A_out = self.decoder_A(x)  # [N, 2] -> (A_real, A_imag)
-                # out = A_out * self.output_scale_A  # For complex EM, we only predict A
             if self.mixed_em:
                 out = self.output_head(x)  # [N, T]
                 A_out = self.decoder_A(x)  # [N, 2] -> (A_real, A_imag)
@@ -322,6 +411,12 @@ class MeshGraphNet(nn.Module):
                 out = self.output_head(x)  # [N, T]
 
         return out
+
+    def set_split_first_linear(self, enabled: bool = True):
+        """Switch every processor layer between the split and the original concat form."""
+        for layer in self.gnn_layers:
+            layer.split_first_linear = bool(enabled)
+        return self
 
     def __repr__(self):
         return f"MeshGraphNet(layers={self.num_layers}, hidden_dim={self.hidden_dim})"

@@ -651,13 +651,20 @@ class FEMSolverEM:
         return t
 
     def _free_dofs_mask(self) -> torch.Tensor:
-        """Torch boolean mask for free DOFs."""
+        """Torch boolean mask for free DOFs (cached per finite element space)."""
         free_dofs_bitarray = self.fes.FreeDofs()
-        return torch.tensor(
-            [free_dofs_bitarray[i] for i in range(len(free_dofs_bitarray))],
-            dtype=torch.bool,
-            device=self.device,
-        )
+        key = (id(self.fes), self.fes.ndof, len(free_dofs_bitarray), str(self.device))
+        cached = getattr(self, "_free_dofs_mask_cache", None)
+        if cached is None or cached[0] != key:
+            mask = torch.tensor(
+                [free_dofs_bitarray[i] for i in range(len(free_dofs_bitarray))],
+                dtype=torch.bool,
+                device=self.device,
+            )
+            cached = (key, mask)
+            self._free_dofs_mask_cache = cached
+        # clone: callers may modify the mask in place
+        return cached[1].clone()
 
     def _apply_dirichlet(
         self,
