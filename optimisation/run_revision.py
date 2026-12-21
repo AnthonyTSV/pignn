@@ -40,6 +40,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -666,7 +667,13 @@ def run_all(exp_name, opts):
         with open(out / "log.txt", "a") as log:
             log.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(cmd)}\n")
             log.flush()
-            rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT).returncode
+            # One inductor cache per job: concurrent jobs sharing the default cache can read
+            # half-written kernels (Windows: "null bytes" / missing triton_* attribute).
+            env = dict(os.environ)
+            env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(
+                Path(tempfile.gettempdir()) / "pignn_inductor" / exp_name / j["name"].replace("/", "_")))
+            rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT,
+                                env=env).returncode
         status = "ok" if rc == 0 else f"FAILED (exit {rc}, see {out / 'log.txt'})"
         print(f"  {j['name']}: {status} [{(time.time() - t0) / 60:.1f} min]", flush=True)
         return rc
