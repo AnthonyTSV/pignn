@@ -71,13 +71,18 @@ New trainer config keys (both trainers; defaults reproduce the paper):
 | `scaling` | 14 | R2.3 | Epoch time, prediction time, peak GPU memory and FEM time, EM and thermal TEAM, mesh scale 1.0 → 0.13; OOM is recorded, not fatal; always one job at a time |
 | `coarse2fine` | 8 | R2.4 | Paper TEAM checkpoints (or `--em-ckpt` / `--thermal-ckpt`) on meshes refined by 0.7, 0.5, 0.35 |
 | `ablation` | 8 | R1.3 | Aluminium EM, layers {4, 8, 12, 16} × width {64, 128} |
-| `thermal_team` | 1 | R2.2 | TEAM thermal from scratch on the fast path (paper run: 72.5 h) |
+| `thermal_team` | 3 | R2.2 | TEAM thermal from scratch on the fast path (paper run: 72.5 h), seeds 0–2 |
+| `multires` | 13 | R2.4 | TEAM EM trained on mesh scales {1.0}, {1.0, 0.5} and {1.4, 1.0} (the last is coarse only) × 3 seeds, thermal on {1.0} and {1.0, 0.5}; each evaluated on scales 1.0 → 0.25 without retraining. `1.0` reuses the gate / thermal_team checkpoints. `fem_interp_from{1.0,1.4}`: coarse FEM interpolated (P1) onto the finer mesh, the baseline to beat |
+| `precond_var` | 24 | R2.2 | Cheaper P in the preconditioned loss: `kre` (K_re⁻¹, independent of f and σ), `a4` (P at 4× ωσ), `jacobi`, `ilu`; aluminium and TEAM × 3 seeds. Records `precond_build_s` and `fem_factor_s` (one sparse LU of the complex matrix). `--cases param --variants kre`: the parametric model |
+| `param_thermal` | 2 | R1.6 | Parametric (I, f) thermal model on the fast path with a cosine schedule, on the paper 4×4 grid and on a 4×6 grid with f ∈ {2, 2.6, 3.2, 3.8, 4.4, 5} kHz (no held-out frequency), then the held-out chain with it |
+| `team_chain` | 3 | R2.2 | TEAM four-case chain (A FEM+FEM, B learned source + FEM, C FEM source + learned, D learned + learned), published models and revised seeds 0–2. Evaluation only |
 
 ```bash
 python optimisation/run_revision.py list [experiment]
 python optimisation/run_revision.py run gate --workers 4 [--only team_precond] [--epochs N] [--dry-run]
 python optimisation/run_revision.py summary gate       # mean ± std over seeds, epochs to 3 %
 bash optimisation/revision_queue.sh 1                  # night 1; then stage 2 after reading the gate
+bash optimisation/revision_queue.sh 3                  # 22 Dec plan: experiments 1-4
 ```
 
 Training runs use `torch.compile` by default (`--no-compile`); TF32 is off unless `--tf32`.
@@ -93,3 +98,7 @@ Training runs use `torch.compile` by default (`--no-compile`); TF32 is off unles
    operator, then use `(r_re @ P @ r_re + r_im @ P @ r_im) / n_free`.
 4. **Schedule:** the decay of 0.9995 is per epoch and reaches the 1e-5 floor at epoch 9,208.
    Fit the schedule to the epoch budget, or decay on loss plateau.
+
+New trainer config keys of the preconditioned EM loss (defaults reproduce the gate runs):
+`precond_kind` (`exact` / `jacobi` / `ilu`), `precond_im_scale` (α in P = (K_re + α K_im)⁻¹; 0 drops the
+eddy-current term), `precond_ilu_drop_tol` (1e-3), `precond_ilu_fill` (2).

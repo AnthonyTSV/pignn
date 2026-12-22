@@ -416,37 +416,87 @@ class _SpdSolve(torch.autograd.Function):
         return torch.from_numpy(np.ascontiguousarray(z)).to(g), None
 
 
+class _LinOp(torch.autograd.Function):
+    """z = P r with P applied on the CPU by ``fwd``; the backward applies P^T by ``bwd``."""
+
+    @staticmethod
+    def forward(ctx, r, fwd, bwd):
+        ctx.bwd = bwd
+        z = fwd(r.detach().cpu().numpy())
+        return torch.from_numpy(np.ascontiguousarray(z)).to(r)
+
+    @staticmethod
+    def backward(ctx, g):
+        z = ctx.bwd(g.detach().cpu().numpy())
+        return torch.from_numpy(np.ascontiguousarray(z)).to(g), None, None
+
+
+PRECOND_KINDS = ("exact", "jacobi", "ilu")
+
+
 class EMPrecondLoss:
-    """L = (r_re^T P r_re + r_im^T P r_im) / n_free,  P = (K_re + s K_im)_ff^-1.
+    """L = (r_re^T P r_re + r_im^T P r_im) / n_free,  P ~ (K_re + alpha s K_im)_ff^-1.
 
     r = K a - f is the same discrete residual as the paper's loss; only the norm differs.
     P depends on the operator alone (no labels) and turns the h^-4-conditioned
     ||r||^2_{M^-1} into an energy-like norm. s = sign of K_im's diagonal, so the
     preconditioner is SPD whatever sign convention K_im uses.
-    Dense P on the GPU up to ``dense_limit`` free dofs, sparse LU on the CPU above.
+
+    kind      "exact"  (default) P = B^-1, B = (K_re + alpha s K_im)_ff: dense Cholesky inverse
+                       on the GPU up to ``dense_limit`` free dofs, sparse LU on the CPU above.
+              "jacobi" P = diag(B)^-1 (no factorisation at all).
+              "ilu"    P = incomplete LU of B (scipy spilu, ``ilu_drop_tol``/``ilu_fill``),
+                       applied on the CPU; not exactly symmetric, so the backward uses P^T.
+    im_scale  alpha. 1 (default) is the operator of this problem. 0 drops the eddy-current
+              term: P = K_re^-1 is then independent of frequency and conductivity, so one
+              factorisation serves every (f, sigma) on a mesh. alpha != 1 is P built at
+              alpha times this problem's omega*sigma.
+    ``build_s`` records the time spent building P.
     """
 
-    def __init__(self, fem, device, dense_limit: int = 12000):
+    def __init__(self, fem, device, dense_limit: int = 12000, kind: str = "exact",
+                 im_scale: float = 1.0, ilu_drop_tol: float = 1e-3, ilu_fill: float = 2.0):
+        import time as _time
+
+        t0 = _time.perf_counter()
+        if kind not in PRECOND_KINDS:
+            raise ValueError(f"precond kind must be one of {PRECOND_KINDS}, got {kind!r}")
+        self.kind, self.im_scale = kind, float(im_scale)
         Kr, Ki = fem.bilinear_form
         self.dev = device
         self.free = fem._free_dofs_mask().to(device)
         free_np = self.free.cpu().numpy()
         Kr_s, Ki_s = _to_scipy(Kr), _to_scipy(Ki)
         s = 1.0 if Ki_s.diagonal()[free_np].sum() >= 0 else -1.0
-        A = (Kr_s + s * Ki_s)[free_np][:, free_np].tocsc()
+        A = (Kr_s + self.im_scale * s * Ki_s)[free_np][:, free_np].tocsc()
         self.n_free = int(free_np.sum())
         self.Kr = Kr.coalesce().to(device)
         self.Ki = Ki.coalesce().to(device)
         self.f = fem.linear_form.to(device=device, dtype=torch.float64)
-        if self.n_free <= dense_limit:
+        self.P = self.d = self.solver = None
+        if kind == "jacobi":
+            self.d = torch.tensor(1.0 / A.diagonal(), dtype=torch.float64, device=device)
+        elif kind == "ilu":
+            ilu = spla.spilu(A, drop_tol=float(ilu_drop_tol), fill_factor=float(ilu_fill))
+            cols = lambda b, trans: np.column_stack(
+                [ilu.solve(b[:, j], trans) for j in range(b.shape[1])])
+            self._ilu_fwd = lambda b: cols(b, "N")
+            self._ilu_bwd = lambda b: cols(b, "T")
+            self.ilu_nnz = int(ilu.nnz)
+        elif self.n_free <= dense_limit:
             Ad = torch.tensor(A.toarray(), dtype=torch.float64, device=device)
             self.P = torch.cholesky_inverse(torch.linalg.cholesky(Ad))
-            self.solver = None
         else:
-            self.P = None
             self.solver = spla.factorized(A)
+        if torch.cuda.is_available() and device.type == "cuda":
+            torch.cuda.synchronize()
+        self.build_s = _time.perf_counter() - t0
 
     def _apply_P(self, R):
+        if self.d is not None:
+            return R * self.d[:, None]
+        if self.kind == "ilu":
+            return _LinOp.apply(R, self._ilu_fwd, self._ilu_bwd)
         if self.P is not None:
             return self.P @ R
         return _SpdSolve.apply(R, lambda b: np.column_stack(

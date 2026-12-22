@@ -22,7 +22,17 @@ Experiments (reviewer comment in brackets):
   scaling      time and peak memory per epoch / per prediction vs mesh size,
                EM and thermal TEAM 36, with the FEM time on the same machine     [R2.3]
   coarse2fine  a model trained on the paper TEAM mesh, evaluated on finer meshes [R2.4]
-  thermal_team TEAM 36 thermal retrained from scratch on the fast path           [R2.2]
+  thermal_team TEAM 36 thermal retrained from scratch on the fast path, 3 seeds   [R2.2]
+
+Added 22 Dec (plan experiments 1-4):
+
+  multires      train on one or two TEAM mesh resolutions, evaluate on finer
+                meshes; FEM interpolation baseline                              [R2.4]
+  precond_var   cheaper preconditioners: K_re^-1, P at 4x omega*sigma, Jacobi,
+                incomplete LU; records the cost of building P                    [R2.2]
+  param_thermal parametric (I, f) thermal model on the fast path, paper and
+                denser f grid, then the held-out chain with it                  [R1.6]
+  team_chain    TEAM 36 four-case chain (A-D), published and revised models     [R2.2]
 
 Defaults: torch.compile on for training (``--no-compile`` to switch off), TF32 off
 (``--tf32`` to switch on; it moves results slightly). ``scaling`` always runs one job at a
@@ -254,7 +264,91 @@ def train_em(problems, cfg, out: Path, extra: dict):
         "epochs_to": {f"{p}pct": first_epoch_below(hist, p / 100) for p in (10, 5, 3, 2, 1)},
         "l2_history": hist,
     }
+    pre = getattr(tr, "_precond", None)
+    if pre:  # cost of building P, against one sparse factorisation of the complex FEM matrix
+        summary["precond_build_s"] = [float(p.build_s) for _, p in sorted(pre.items())]
+        summary["fem_factor_s"] = fem_factor_time(tr.all_fem_solvers[idx[0]])
     return summary
+
+
+def fem_factor_time(fem, reps=3):
+    """Median time of one sparse LU of the complex EM matrix restricted to the free dofs."""
+    import scipy.sparse.linalg as spla
+    from new_pignn.fast_physics import _to_scipy
+
+    Kr, Ki = fem.bilinear_form
+    free = fem._free_dofs_mask().cpu().numpy()
+    K = (_to_scipy(Kr) + 1j * _to_scipy(Ki))[free][:, free].tocsc()
+    return _time_it(lambda: spla.splu(K), reps, 1)
+
+
+def em_eval(ckpt, scale, out: Path):
+    """An EM checkpoint evaluated against FEM on the TEAM 36 mesh of one scale."""
+    from new_pignn.trainer_em import PIMGNTrainerEM
+
+    out.mkdir(parents=True, exist_ok=True)
+    prob = em_problem("team", scale)
+    with quiet():
+        tr = PIMGNTrainerEM([prob], eval_config(out, ckpt, "em"))
+        pred, gt, _ = tr.evaluate_with_ground_truth(problem_indices=[0])
+    return dict(nodes=prob.mesh.nv, l2_A_pct=100 * rel_l2(pred[0], gt[0]))
+
+
+def t_metrics(P, G):
+    """Temperature errors of P against G, both [steps, nodes] on the same nodes."""
+    m = min(len(P), len(G))
+    return dict(spacetime_T_l2_pct=100 * rel_l2(P[1:m].ravel(), G[1:m].ravel()),
+                final_T_l2_pct=100 * rel_l2(P[m - 1], G[m - 1]),
+                Tmax_fem=float(G[m - 1].max()), Tmax_sur=float(P[m - 1].max()))
+
+
+def thermal_eval(ckpt, scale, out: Path):
+    """A thermal TEAM 36 checkpoint rolled out with the FEM source on the mesh of one scale."""
+    import numpy as np
+    from new_pignn.thermal_problems import ih_team_36_problem
+    from new_pignn.trainer import PIMGNTrainer
+
+    out.mkdir(parents=True, exist_ok=True)
+    with quiet():
+        prob = ih_team_36_problem(mesh_scale=scale)
+        tr = PIMGNTrainer([prob], eval_config(out, ckpt, "thermal"))
+        pred, gt, _ = tr.evaluate_with_ground_truth(problem_indices=[0])
+    wp = np.asarray(prob.wp_node_mask, dtype=bool)
+    return dict(nodes=prob.mesh.nv,
+                **t_metrics(np.asarray(pred[0])[:, wp], np.asarray(gt[0])[:, wp]))
+
+
+def vertex_xy(mesh):
+    import numpy as np
+
+    return np.array([p.p[:2] for p in mesh.ngmesh.Points()], dtype=float)
+
+
+class P1Interp:
+    """Evaluate nodal P1 fields of ``mesh`` at the points ``pts`` (exact P1 interpolation).
+
+    Points are pulled towards ``centre`` by a relative 1e-7, so that points on an interface
+    or on the outer boundary are found inside the intended elements."""
+
+    def __init__(self, mesh, pts, centre):
+        import numpy as np
+        import ngsolve as ng
+
+        self.fes = ng.H1(mesh, order=1)
+        assert self.fes.ndof == mesh.nv, "P1 dofs must be the vertices"
+        c = np.asarray(centre, dtype=float)
+        q = c + (np.asarray(pts, dtype=float) - c) * (1 - 1e-7)
+        self.mips = mesh(q[:, 0], q[:, 1])
+        self.gf = ng.GridFunction(self.fes)
+
+    def __call__(self, vals):
+        import numpy as np
+
+        vals = np.asarray(vals)[: self.fes.ndof]
+        if np.iscomplexobj(vals):
+            return self(vals.real) + 1j * self(vals.imag)
+        self.gf.vec.FV().NumPy()[:] = vals
+        return np.asarray(self.gf(self.mips)).ravel()
 
 
 # --------------------------------------------------------------------------------------
@@ -349,6 +443,8 @@ class Heldout(Experiment):
     def jobs(self, o):
         ck = self.em_ckpt(o)
         label = ("chain_" + ck.parent.name) if ck.is_file() else "thermal_only"
+        if o.thermal_ckpt:  # keep results of other thermal models apart
+            label += "__th_" + Path(o.thermal_ckpt).parent.name
         cases = HELDOUT_CASES
         if o.cases_if:
             cases = [(float(a), float(b), "custom") for a, b in
@@ -528,37 +624,14 @@ class CoarseToFine(Experiment):
                         kind="thermal", scale=s, ckpt=str(th_ck)) for s in scales])
 
     def run(self, j, o, out):
-        import numpy as np
-        from new_pignn.thermal_problems import ih_team_36_problem
-        from new_pignn.trainer import PIMGNTrainer
-        from new_pignn.trainer_em import PIMGNTrainerEM
-
-        res = dict(j)
-        if j["kind"] == "em":
-            prob = em_problem("team", j["scale"])
-            with quiet():
-                tr = PIMGNTrainerEM([prob], eval_config(out, j["ckpt"], "em"))
-                pred, gt, _ = tr.evaluate_with_ground_truth(problem_indices=[0])
-            res.update(nodes=prob.mesh.nv, l2_A_pct=100 * rel_l2(pred[0], gt[0]))
-        else:
-            with quiet():
-                prob = ih_team_36_problem(mesh_scale=j["scale"])
-                tr = PIMGNTrainer([prob], eval_config(out, j["ckpt"], "thermal"))
-                pred, gt, _ = tr.evaluate_with_ground_truth(problem_indices=[0])
-            wp = np.asarray(prob.wp_node_mask, dtype=bool)
-            P, G = np.asarray(pred[0])[:, wp], np.asarray(gt[0])[:, wp]
-            m = min(len(P), len(G))
-            res.update(nodes=prob.mesh.nv,
-                       spacetime_T_l2_pct=100 * rel_l2(P[1:m].ravel(), G[1:m].ravel()),
-                       final_T_l2_pct=100 * rel_l2(P[m - 1], G[m - 1]),
-                       Tmax_fem=float(G[m - 1].max()), Tmax_sur=float(P[m - 1].max()))
-        return res
+        evaluate = em_eval if j["kind"] == "em" else thermal_eval
+        return dict(j, **evaluate(j["ckpt"], j["scale"], out))
 
 
 class ThermalTeam(Experiment):
     """TEAM 36 thermal from scratch with the fast path (paper run: 10,085 epochs, 72.5 h)."""
 
-    defaults = dict(epochs=10000, seeds=[0], schedules=["exp"])
+    defaults = dict(epochs=10000, seeds=[0, 1, 2], schedules=["exp"])
 
     def jobs(self, o):
         return [dict(name=f"thermal_team_{s}_s{seed}", schedule=s, seed=seed)
@@ -593,9 +666,320 @@ class ThermalTeam(Experiment):
                     final_T_l2_pct=100 * rel_l2(P[m - 1], G[m - 1]))
 
 
+# --------------------------------------------------------------------------------------
+# Experiments added 22 Dec (plan: experiments 1-4)
+# --------------------------------------------------------------------------------------
+def ckpt_of(exp, job):
+    return OUT_ROOT / exp / job / "pimgn_trained_model.pth"
+
+
+def parse_set(ts: str):
+    return [float(x) for x in ts.split("+")]
+
+
+class MultiRes(Experiment):
+    """Train on one or more TEAM 36 mesh resolutions, evaluate on finer meshes without
+    retraining [R2.4]. Train set "1.0" reuses the gate (EM, preconditioned + cosine) and
+    thermal_team checkpoints of the same seed when they exist. "1.4+1.0" trains only on
+    meshes no finer than the paper mesh, so every evaluation mesh below 1.0 is finer than
+    anything seen in training: the reviewer's train-coarse / deploy-fine test.
+    fem_interp jobs give the baseline: the FEM solution of a coarse mesh interpolated (P1)
+    onto the finer mesh, against the FEM solution of that mesh."""
+
+    defaults = dict(epochs=10000, seeds=[0, 1, 2], kinds=["em", "thermal", "fem"],
+                    train_sets=["1.0", "1.0+0.5", "1.4+1.0"],
+                    thermal_sets=["1.0", "1.0+0.5"], thermal_seeds=[0],
+                    fem_from=[1.0, 1.4], eval_scales=[1.0, 0.7, 0.5, 0.35, 0.25])
+
+    def jobs(self, o):
+        J = []
+        if "em" in o.kinds:
+            J += [dict(name=f"em_{ts}_s{seed}", kind="em", train_set=ts, seed=seed,
+                       reuse=str(ckpt_of("gate", f"team_precond_cosine_s{seed}")) if ts == "1.0" else None)
+                  for ts in o.train_sets for seed in o.seeds]
+        if "thermal" in o.kinds:
+            J += [dict(name=f"thermal_{ts}_s{seed}", kind="thermal", train_set=ts, seed=seed,
+                       reuse=str(ckpt_of("thermal_team", f"thermal_team_exp_s{seed}")) if ts == "1.0" else None)
+                  for ts in o.thermal_sets for seed in o.thermal_seeds]
+        if "fem" in o.kinds:
+            J += [dict(name=f"fem_interp_from{s}", kind="fem_interp", src=s) for s in o.fem_from]
+        return J
+
+    def run(self, j, o, out):
+        if j["kind"] == "fem_interp":
+            return self.fem_interp(j, o, out)
+        import numpy as np
+        res = dict(j)
+        ckpt = Path(j["reuse"]) if j.get("reuse") else None
+        if ckpt is not None and ckpt.is_file():
+            res["trained_here"] = False
+        else:
+            scales = parse_set(j["train_set"])
+            if j["kind"] == "em":
+                problems = [em_problem("team", s) for s in scales]
+                cfg = em_config(out, o, em_loss="precond", schedule="cosine", seed=j["seed"])
+                res.update(train_em(problems, cfg, out, {}))
+            else:
+                from new_pignn.thermal_problems import ih_team_36_problem
+                from new_pignn.trainer import PIMGNTrainer
+
+                with quiet():
+                    problems = [ih_team_36_problem(mesh_scale=s) for s in scales]
+                # the thermal_team recipe (paper loss and schedule), several meshes per epoch
+                cfg = thermal_config(out, o, schedule="exp", seed=j["seed"],
+                                     generate_ground_truth_for_validation=True, save_interval=300)
+                tr = PIMGNTrainer(problems, cfg)
+                t0 = time.time()
+                tr.train(train_problems_indices=list(range(len(problems))))
+                times = tr.logger.log_data["training_history"]["epoch_times"]
+                res.update(train_s=time.time() - t0, epochs=cfg["epochs"], gpu=gpu_name(),
+                           epoch_s_median=float(np.median(times)), params=n_params(tr.model),
+                           nodes_train=[p.mesh.nv for p in problems])
+                tr.save_logs()
+                tr.save_checkpoint(str(out / "pimgn_trained_model.pth"), epoch=cfg["epochs"] - 1)
+                del tr
+            ckpt = out / "pimgn_trained_model.pth"
+            res["trained_here"] = True
+        res["ckpt"] = str(ckpt)
+        evaluate = em_eval if j["kind"] == "em" else thermal_eval
+        res["eval"] = {f"s{s}": evaluate(ckpt, s, out / f"eval_s{s}") for s in o.eval_scales}
+        return res
+
+    def fem_interp(self, j, o, out):
+        import numpy as np
+        import torch
+        from new_pignn.fem import FEMSolver
+        from new_pignn.fem_em import FEMSolverEM
+        from new_pignn.thermal_problems import ih_team_36_problem
+
+        cpu = torch.device("cpu")
+        src = j["src"]
+
+        def em_fem(s):
+            p = em_problem("team", s)
+            with quiet():
+                return p, np.asarray(FEMSolverEM(p.mesh, order=1, problem=p, device=cpu).solve(p))
+
+        def th_fem(s):
+            with quiet():
+                p = ih_team_36_problem(mesh_scale=s)
+                T = np.asarray(FEMSolver(p.mesh, order=1, problem=p).solve_transient_problem(p))
+            return p, T
+
+        em_s, A_s = em_fem(src)
+        th_s, T_s = th_fem(src)
+        res = dict(j, nodes_src=em_s.mesh.nv, eval={})
+        for s in o.eval_scales:
+            if s >= src:  # only meshes finer than the source
+                continue
+            em_f, A_f = em_fem(s)
+            xy = vertex_xy(em_f.mesh)
+            A_i = P1Interp(em_s.mesh, xy, xy.mean(axis=0))(A_s)
+            r = dict(nodes=em_f.mesh.nv, l2_A_pct=100 * rel_l2(A_i, A_f[: len(A_i)]))
+            th_f, T_f = th_fem(s)
+            wp = np.asarray(th_f.wp_node_mask, dtype=bool)
+            xy = vertex_xy(th_f.mesh)[wp]
+            centre = 0.5 * (xy.min(axis=0) + xy.max(axis=0))  # inside the billet
+            interp = P1Interp(th_s.mesh, xy, centre)
+            T_i = np.stack([interp(T) for T in T_s])
+            r.update(t_metrics(T_i, T_f[:, wp]))
+            res["eval"][f"s{s}"] = r
+        return res
+
+
+PRECOND_VARIANTS = {  # name -> trainer config of the preconditioned EM loss
+    "exact": dict(precond_kind="exact"),                       # gate: P = (K_re + K_im)^-1
+    "kre": dict(precond_kind="exact", precond_im_scale=0.0),   # K_re^-1: no frequency, no sigma
+    "a0.25": dict(precond_kind="exact", precond_im_scale=0.25),
+    "a4": dict(precond_kind="exact", precond_im_scale=4.0),    # built at 4x omega*sigma
+    "jacobi": dict(precond_kind="jacobi"),                     # diagonal only, no factorisation
+    "ilu": dict(precond_kind="ilu"),                           # incomplete LU, drop 1e-3, fill 2
+}
+
+
+class PrecondVar(Experiment):
+    """Is the exact per-problem factorisation in the preconditioned loss needed? [R2.2]
+    Variants of P (see PRECOND_VARIANTS) with the cosine schedule; compare with gate
+    *_precond_cosine (exact P) and *_mass_cosine (no P). Case "param" (opt-in) trains the
+    parametric (I, f) model of param_em with each variant."""
+
+    defaults = dict(epochs=10000, seeds=[0, 1, 2], variants=["kre", "a4", "jacobi", "ilu"],
+                    cases=["aluminium", "team"], schedules=["cosine"])
+
+    def jobs(self, o):
+        return [dict(name=f"{c}_{v}_{s}_s{seed}", case=c, variant=v, schedule=s, seed=seed)
+                for c in o.cases for v in o.variants for s in o.schedules for seed in o.seeds]
+
+    def run(self, j, o, out):
+        kw = dict(PRECOND_VARIANTS[j["variant"]])
+        if j["case"] == "param":
+            problems = [param_em_problem(i, f) for i in GRID for f in GRID]
+            kw["batch_size"] = 2
+        else:
+            problems = [em_problem(j["case"])]
+        cfg = em_config(out, o, em_loss="precond", schedule=j["schedule"], seed=j["seed"], **kw)
+        return train_em(problems, cfg, out, dict(j))
+
+
+THERMAL_GRIDS = {  # (currents, frequencies); "dense" avoids every held-out frequency
+    "paper": (GRID, GRID),
+    "dense": (GRID, [2000.0, 2600.0, 3200.0, 3800.0, 4400.0, 5000.0]),
+}
+
+
+class ParamThermal(Experiment):
+    """The parametric (I, f) thermal model retrained on the fast path, on the paper's 4x4
+    grid and on a denser frequency grid, then the held-out chain of `heldout` with the new
+    model [R1.6]. The published model: 2,000 epochs, exponential decay, 10 h."""
+
+    defaults = dict(epochs=2000, seeds=[0], grids=["paper", "dense"], schedules=["cosine"])
+
+    def jobs(self, o):
+        return [dict(name=f"param_thermal_{g}_{s}_s{seed}", grid=g, schedule=s, seed=seed)
+                for g in o.grids for s in o.schedules for seed in o.seeds]
+
+    def run(self, j, o, out):
+        import numpy as np
+        from new_pignn.thermal_problems import create_ih_problem_curr_freq
+        from new_pignn.trainer import PIMGNTrainer
+
+        Is, fs = THERMAL_GRIDS[j["grid"]]
+        with quiet():
+            problems = [create_ih_problem_curr_freq(current=i, frequency=f) for i in Is for f in fs]
+        idx = list(range(len(problems)))
+        cfg = thermal_config(out, o, schedule=j["schedule"], seed=j["seed"], batch_size=2,
+                             generate_ground_truth_for_validation=True, save_interval=100)
+        tr = PIMGNTrainer(problems, cfg)
+        t0 = time.time()
+        tr.train(train_problems_indices=idx)
+        train_s = time.time() - t0
+        tr.save_logs()
+        ckpt = out / "pimgn_trained_model.pth"
+        tr.save_checkpoint(str(ckpt), epoch=cfg["epochs"] - 1)
+        with quiet():
+            pred, gt, _ = tr.evaluate_with_ground_truth(problem_indices=idx)
+        errs = []
+        for p, P, G in zip(problems, pred, gt):
+            wp = np.asarray(p.wp_node_mask, dtype=bool)
+            errs.append(t_metrics(np.asarray(P)[:, wp], np.asarray(G)[:, wp])["spacetime_T_l2_pct"])
+        times = tr.logger.log_data["training_history"]["epoch_times"]
+        res = dict(j, gpu=gpu_name(), train_s=train_s, epochs=cfg["epochs"],
+                   epoch_s_median=float(np.median(times)), params=n_params(tr.model),
+                   n_settings=len(problems), grid=[[i, f] for i in Is for f in fs],
+                   train_spacetime_pct_mean=float(np.mean(errs)),
+                   train_spacetime_pct_max=float(np.max(errs)),
+                   train_spacetime_pct=errs)
+        del tr
+
+        # held-out chain with the new thermal model and the param_em EM model
+        h = Heldout()
+        o2 = argparse.Namespace(**vars(o))
+        o2.thermal_ckpt, o2.em_ckpt = str(ckpt), None
+        em_ck = h.em_ckpt(o2)
+        res["heldout"] = []
+        for i, f, kind in HELDOUT_CASES:
+            hj = dict(name=f"I{int(i)}_f{int(f)}", current=i, frequency=f, kind=kind,
+                      on_grid=bool(i in Is and f in fs),
+                      em_ckpt=str(em_ck) if em_ck.is_file() else None)
+            hout = out / "heldout" / hj["name"]
+            hout.mkdir(parents=True, exist_ok=True)
+            res["heldout"].append(h.run(hj, o2, hout))
+        return res
+
+
+class TeamChain(Experiment):
+    """Reduced TEAM 36 coupled chain with the four source / thermal-solver combinations
+    (A FEM+FEM, B learned source + FEM, C FEM source + learned, D learned + learned), as in
+    the aluminium case. "paper" uses the published models; "revised_s<k>" pairs gate
+    team_precond_cosine_s<k> with thermal_team_exp_s<k>. Evaluation only."""
+
+    defaults = dict(epochs=0, seeds=[0, 1, 2])
+
+    def pairs(self, o):
+        p = {"paper": (PAPER_CKPT["em_team"], PAPER_CKPT["thermal_team"])}
+        for s in o.seeds:
+            p[f"revised_s{s}"] = (ckpt_of("gate", f"team_precond_cosine_s{s}"),
+                                  ckpt_of("thermal_team", f"thermal_team_exp_s{s}"))
+        return p
+
+    def jobs(self, o):
+        J = []
+        for name, (e, t) in self.pairs(o).items():
+            if e.is_file() and t.is_file():
+                J.append(dict(name=name, em_ckpt=str(e), thermal_ckpt=str(t)))
+            else:
+                print(f"team_chain: {name} skipped, checkpoint missing", file=sys.stderr)
+        return J
+
+    def run(self, j, o, out):
+        import numpy as np
+        import torch
+        import ngsolve as ng
+        from new_pignn.em_eddy_problems import em_team_36_problem
+        from new_pignn.fem import FEMSolver
+        from new_pignn.fem_em import FEMSolverEM
+        from new_pignn.thermal_problems import ih_team_36_problem
+        from new_pignn.trainer import PIMGNTrainer
+        from new_pignn.trainer_em import PIMGNTrainerEM
+
+        with quiet():
+            th = ih_team_36_problem()
+            em = em_team_36_problem(mesh=th.mesh)
+        mesh, n = th.mesh, th.mesh.nv
+        wp = np.asarray(th.wp_node_mask, dtype=bool)
+        q_problem = np.asarray(th.source_function, dtype=float).copy()
+
+        # lumped axisymmetric weights w_i = int_wp 2 pi r phi_i, so P = sum_i Q_i w_i
+        fes = ng.H1(mesh, order=1)
+        lf = ng.LinearForm(fes)
+        lf += 2 * np.pi * ng.x * fes.TestFunction() * ng.dx(definedon=mesh.Materials("mat_workpiece"))
+        lf.Assemble()
+        w = lf.vec.FV().NumPy().copy()
+
+        def joule(A):
+            return np.where(wp, nodal_joule(A, em, n), 0.0)
+
+        def fem_T(q):
+            th.source_function = q
+            with quiet():
+                return np.asarray(FEMSolver(mesh, order=1, problem=th).solve_transient_problem(th))
+
+        with quiet():
+            A_fem = np.asarray(FEMSolverEM(mesh, order=1, problem=em,
+                                           device=torch.device("cpu")).solve(em))
+            em_tr = PIMGNTrainerEM([em], eval_config(out / "em", j["em_ckpt"], "em"))
+            A_sur = np.asarray(em_tr.predict(problem_idx=0))
+            th_tr = PIMGNTrainer([th], eval_config(out / "thermal", j["thermal_ckpt"], "thermal"))
+        q_fem, q_sur = joule(A_fem), joule(A_sur)
+
+        def sur_T(q):
+            th.source_function = q
+            th_tr._fast.pop(0, None)  # the thermal graph carries the source: rebuild it
+            with quiet():
+                p = th_tr.rollout(problem_idx=0)
+            p = p[0] if isinstance(p, tuple) else p
+            return np.asarray([np.asarray(x) for x in p])
+
+        T = {"A": fem_T(q_fem), "B": fem_T(q_sur), "C": sur_T(q_fem), "D": sur_T(q_sur)}
+        ref = T["A"][:, wp]
+        res = dict(j, n_nodes=n,
+                   em_A_l2_pct=100 * rel_l2(A_sur[:n], A_fem[:n]),
+                   source_l2_pct=100 * rel_l2(q_sur[wp], q_fem[wp]),
+                   source_check_pct=100 * rel_l2(q_fem[wp], q_problem[wp]),
+                   power_fem_kw=float(q_fem @ w) / 1e3, power_sur_kw=float(q_sur @ w) / 1e3,
+                   Tmax_A=float(ref[-1].max()))
+        for c in "BCD":
+            m = t_metrics(T[c][:, wp], ref)
+            m["dTmax_K"] = m["Tmax_sur"] - m["Tmax_fem"]
+            res[c] = m
+        return res
+
+
 EXPERIMENTS = {
     "gate": Gate(), "ablation": Ablation(), "param_em": ParamEM(), "heldout": Heldout(),
     "scaling": Scaling(), "coarse2fine": CoarseToFine(), "thermal_team": ThermalTeam(),
+    "multires": MultiRes(), "precond_var": PrecondVar(), "param_thermal": ParamThermal(),
+    "team_chain": TeamChain(),
 }
 
 
@@ -603,7 +987,8 @@ EXPERIMENTS = {
 # Driver
 # --------------------------------------------------------------------------------------
 PASS = ["epochs", "seeds", "losses", "schedules", "cases", "layers", "widths", "scales",
-        "em_ckpt", "thermal_ckpt", "cases_if", "loss_s"]
+        "em_ckpt", "thermal_ckpt", "cases_if", "loss_s", "kinds", "train_sets", "eval_scales",
+        "variants", "grids"]
 
 
 def resolve(exp: Experiment, opts):
@@ -717,7 +1102,30 @@ def summarise(exp_name):
         w.writerows(rows)
     print(f"{exp_name}: {len(rows)} finished jobs -> {root / 'summary.csv'}")
 
-    if exp_name in ("gate", "ablation", "param_em"):  # mean +- std over seeds
+    if exp_name == "multires":  # mean +- std over seeds of the error on each mesh
+        groups = {}
+        for r in rows:
+            groups.setdefault(r["name"].rsplit("_s", 1)[0], []).append(r)
+        scales = sorted({k[5:].rsplit(".", 1)[0] for r in rows for k in r if k.startswith("eval.")},
+                        key=lambda x: -float(x[1:]))
+        print("  " + f"{'run':30s} {'n':>2s} " + " ".join(f"{s:>13s}" for s in scales))
+        for g, rs in sorted(groups.items()):
+            metrics = {"em": ["l2_A_pct"], "thermal": ["spacetime_T_l2_pct"],
+                       "fem_interp": ["l2_A_pct", "spacetime_T_l2_pct"]}[rs[0]["kind"]]
+            for m in metrics:
+                cells = []
+                for sc in scales:
+                    v = [r[f"eval.{sc}.{m}"] for r in rs if r.get(f"eval.{sc}.{m}") is not None]
+                    if not v:
+                        cells.append(f"{'-':>13s}")
+                        continue
+                    mu = sum(v) / len(v)
+                    sd = math.sqrt(sum((x - mu) ** 2 for x in v) / max(1, len(v) - 1))
+                    cells.append(f"{mu:7.2f} ± {sd:4.2f}")
+                lab = g + (" (A)" if m == "l2_A_pct" else " (T)")
+                print(f"  {lab:30s} {len(rs):2d} " + " ".join(cells))
+        print("  (A): relative l2 error of A [%]; (T): space-time temperature error [%]")
+    elif exp_name in ("gate", "ablation", "param_em", "precond_var"):  # mean +- std over seeds
         groups = {}
         for r in rows:
             g = r["name"].rsplit("_s", 1)[0]
@@ -754,7 +1162,14 @@ def main(argv=None):
     ap.add_argument("--seeds", type=int, nargs="+")
     ap.add_argument("--losses", nargs="+", choices=["mass", "precond"])
     ap.add_argument("--schedules", nargs="+", choices=["exp", "cosine", "constant"])
-    ap.add_argument("--cases", nargs="+", choices=["aluminium", "team"])
+    ap.add_argument("--cases", nargs="+", choices=["aluminium", "team", "param"],
+                    help="param: precond_var only")
+    ap.add_argument("--kinds", nargs="+", choices=["em", "thermal", "fem"], help="multires")
+    ap.add_argument("--train-sets", dest="train_sets", nargs="+",
+                    help="multires EM: mesh scales joined by +, e.g. 1.0+0.5 1.4+1.0")
+    ap.add_argument("--eval-scales", dest="eval_scales", type=float, nargs="+", help="multires")
+    ap.add_argument("--variants", nargs="+", choices=list(PRECOND_VARIANTS), help="precond_var")
+    ap.add_argument("--grids", nargs="+", choices=list(THERMAL_GRIDS), help="param_thermal")
     ap.add_argument("--layers", type=int, nargs="+")
     ap.add_argument("--widths", type=int, nargs="+")
     ap.add_argument("--scales", type=float, nargs="+")

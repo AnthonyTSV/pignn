@@ -458,6 +458,10 @@ class PIMGNTrainerEM:
                 self.all_fem_solvers[problem_idx],
                 self.device,
                 dense_limit=int(self.config.get("precond_dense_limit", 12000)),
+                kind=str(self.config.get("precond_kind", "exact")),
+                im_scale=float(self.config.get("precond_im_scale", 1.0)),
+                ilu_drop_tol=float(self.config.get("precond_ilu_drop_tol", 1e-3)),
+                ilu_fill=float(self.config.get("precond_ilu_fill", 2.0)),
             )
         return self._precond[problem_idx]
 

@@ -59,6 +59,9 @@ LEGACY_CURRENT_SWEEP_DATA = SAVE_DIR / "current_sweep_errors.npy"
 # Training grid (must match trainer_em.py)
 TRAIN_CURRENTS = np.arange(2000, 6000, 1000).astype(float)
 TRAIN_FREQS = np.arange(2000, 6000, 1000).astype(float)
+# Workpiece conductivity [S/m] the checkpoint was trained with. Pass it explicitly: the
+# default of eddy_current_problem_different_currents changed to 6289308 after training.
+TRAIN_SIGMA = 4761904
 
 
 def _require_checkpoint() -> None:
@@ -125,7 +128,7 @@ def _evaluate(current: float, frequency: float) -> float:
     _require_checkpoint()
 
     problem = eddy_current_problem_different_currents(
-        current=current, frequency=frequency
+        current=current, frequency=frequency, sigma_workpiece=TRAIN_SIGMA
     )
     config = {
         "epochs": 1,
