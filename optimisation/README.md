@@ -87,6 +87,36 @@ bash optimisation/revision_queue.sh 3                  # 22 Dec plan: experiment
 
 Training runs use `torch.compile` by default (`--no-compile`); TF32 is off unless `--tf32`.
 
+## Final reruns for the paper (`final_runs.py`)
+
+Experiments E1-E8 of `Padua_paper/paper_structure.md`, with one recipe for every thermal model.
+Runs from PowerShell, cmd or bash; results go to `results/final/<job>/`.
+
+```bash
+python optimisation/final_runs.py smoke      # every kind of job for 3 epochs, in results/final_smoke
+python optimisation/final_runs.py all        # E1 gate, then the rest; same command resumes
+python optimisation/final_runs.py status     # done / epoch reached
+python optimisation/final_runs.py summary    # results/final/tables.md
+```
+
+`all` stops after E1 if the thermal model does not follow its source (`--ignore-gate` continues).
+Needs `results/revision/gate/{aluminium,team}_precond_cosine_s{0,1,2}` and
+`results/revision/param_em/param_em_precond_cosine_s0`, which are reused.
+
+New config keys of the thermal trainer (defaults keep the old behaviour):
+
+| Config key | Default | Effect |
+| --- | --- | --- |
+| `thermal_loss` | `"jacobi"` | `"energy"`: r^T P r with P = (M/dt + K(T0))^-1, the thermal counterpart of the preconditioned EM loss. `"l2"`: mean squared error of each implicit step. Same residual and same minimum as `"jacobi"`, which barely sees smooth errors: on aluminium, 0.01 K of mesh-scale noise costs 12 times more than a source that is 20 % too weak. |
+| `source_scale_range` | `None` | `[low, high]`: each epoch multiplies every problem's source by a random factor, in the graph input and the loss, for the whole trajectory. Label-free; needs the fast path and `source_feature="linear"`. |
+| `source_scale_power` | `1` | Factor uniform in s^(1/power); 2 makes it uniform in the coil current. |
+| `source_feature` | `"log10"` | `"linear"`: the source features are q / `source_ref` and max q / `source_ref`. The old features hide the strength in one log10 column. `source_ref` defaults to the largest nodal source and is saved in `run_config.json`. |
+| `source_weighting` | `False` | Divides each problem's loss by the squared strength of its scaled source; with `"energy"` or `"l2"` the loss is then dimensionless and equals 1 for no heating. |
+| `max_grad_norm` | `1.0` | Gradient clipping; `None` switches it off. `training_history["clip_fraction"]` logs the share of steps above the norm. |
+
+`em_loss="precond"` now also works for the real-valued magnetostatic problems, and electromagnetic
+summaries include the error of the Joule source (`source_l2_pct`).
+
 ## Original integration notes (now implemented)
 
 1. **Graph caching:** build `free_data` once per problem in `PIMGNTrainerEM.__init__`. In the thermal

@@ -227,6 +227,9 @@ class GPUStiffness:
 # --------------------------------------------------------------------------------------
 # Thermal physics loss
 # --------------------------------------------------------------------------------------
+THERMAL_NORMS = ("jacobi", "energy", "l2")
+
+
 class FastThermalResidual:
     """Batched GPU version of ``PIMGNTrainer.compute_physics_informed_loss``.
 
@@ -237,14 +240,27 @@ class FastThermalResidual:
 
     Same value as the reference. The gradient additionally contains dK/dT, which the
     reference drops because it reassembles K from detached temperatures.
+
+    ``norm`` selects how the same residual is measured:
+      "jacobi"  (default) as above.
+      "energy"  r^T P r / C with P = (M/dt + K(T0))_ff^-1 and C = sum(M/dt), the thermal
+                counterpart of ``EMPrecondLoss``; in K^2.
+      "l2"      ||P r||^2_M / sum(M): the mean squared error of each implicit step, in K^2.
+    P is fixed, label-free and built once from the operator at the initial temperature. The
+    Jacobi scaling barely sees smooth errors when conduction dominates: on the aluminium case
+    0.01 K of mesh-scale noise costs 12 times more than a source that is 20 % too weak.
     """
 
-    def __init__(self, fem, problem, device):
+    def __init__(self, fem, problem, device, norm: str = "jacobi"):
+        if norm not in THERMAL_NORMS:
+            raise ValueError(f"thermal loss must be one of {THERMAL_NORMS}, got {norm!r}")
+        self.norm = norm
         self.dev = device
         self.dt = float(problem.time_config.dt)
         n = int(problem.n_nodes)
         self.n = n
         k_table = getattr(problem, "k_table", None)
+        self._T0 = problem.initial_condition
 
         if k_table is not None:
             self.G = GPUStiffness(
@@ -270,6 +286,7 @@ class FastThermalResidual:
         self.M = M
         self.M_diag = _sparse_diag(M, n)
         self.f = fem.neumann_vec.to(device=device, dtype=torch.float64)
+        self.f_src = fem.source_load_vector().to(device=device, dtype=torch.float64)
         self.rad = [
             dict(B=t["matrix"].coalesce().to(device),
                  d=t["diag"].to(device=device, dtype=torch.float64),
@@ -282,9 +299,47 @@ class FastThermalResidual:
         self.mask = free & torch.as_tensor(wp, dtype=torch.bool, device=device) if wp is not None else free
         self.bnd = fem._create_boundary_dofs_vector(problem, device, torch.float64)
         self.last_residual_sq = None
+        self.P = None
+        if norm != "jacobi":
+            on = torch.nonzero(self.mask).squeeze(1)
+            K0 = K_rob.to_dense()
+            if self.G is not None:
+                T0_t = torch.as_tensor(np.asarray(self._T0), dtype=torch.float64, device=device)
+                K0 = K0 + self.G.sparse(T0_t).to_dense()
+            M_ff = M.to_dense()[on][:, on]
+            A = M_ff / self.dt + K0[on][:, on]
+            self.P = torch.cholesky_inverse(torch.linalg.cholesky(0.5 * (A + A.T)))
+            self.capacity = float(M_ff.sum())
+            if norm == "l2":
+                self.P = self.P @ M_ff @ self.P  # P M P, so that r^T P r = ||A^-1 r||^2_M
 
-    def loss(self, pred_free, T_current_full, free_to_original):
-        """pred_free: [n_free, w]; T_current_full: [n] (state before the bundle)."""
+    def _preconditioned(self, R):
+        """Per-node contributions r * P r of [n_active, w] residuals, scaled to K^2 so that
+        their sum over the nodes is the loss of one step."""
+        scale = self.capacity / self.dt if self.norm == "energy" else self.capacity
+        return R * (self.P @ R) / scale
+
+    def source_rms(self) -> float:
+        """Strength of the source in the units of the loss: the square root of the loss that
+        the source load alone produces."""
+        if self.P is not None:
+            return float(self._preconditioned(self.f_src[self.mask][:, None]).sum().sqrt())
+        diag = self.M_diag / self.dt + self.K_rob_diag
+        if self.G is not None:
+            T0 = torch.as_tensor(np.asarray(self._T0), dtype=torch.float64, device=self.dev)
+            diag = diag + _sparse_diag(self.G.sparse(T0), self.n)
+        r = self.f_src / diag.abs().clamp_min(1e-30)
+        return float((r[self.mask] ** 2).mean().sqrt())
+
+    def loss(self, pred_free, T_current_full, free_to_original, source_scale: float = 1.0,
+             norm: str | None = None):
+        """pred_free: [n_free, w]; T_current_full: [n] (state before the bundle).
+
+        ``source_scale`` multiplies the volumetric source and nothing else (the ambient
+        loads of the boundary conditions share the load vector and stay unscaled).
+        ``norm="jacobi"`` evaluates the reference norm whatever this object was built with."""
+        norm = norm or self.norm
+        f = self.f if source_scale == 1.0 else self.f + (source_scale - 1.0) * self.f_src
         n, w = self.n, pred_free.shape[1]
         nf = ~self.free
         P = torch.zeros(n, w, dtype=torch.float64, device=self.dev)
@@ -295,7 +350,7 @@ class FastThermalResidual:
         prev = torch.where(nf[:, None], self.bnd[:, None], prev)
 
         mm = torch.sparse.mm
-        R = mm(self.M, P - prev) / self.dt + mm(self.K_rob, P) - self.f[:, None]
+        R = mm(self.M, P - prev) / self.dt + mm(self.K_rob, P) - f[:, None]
         diag = self.M_diag[:, None] / self.dt + self.K_rob_diag[:, None]
         if self.G is not None:
             G = self.G
@@ -308,6 +363,10 @@ class FastThermalResidual:
         for t in self.rad:
             R = R + mm(t["B"], t["es"] * (Tk ** 4 - t["Ta"] ** 4))
             diag = diag + t["d"][:, None] * (4.0 * t["es"]) * Tk ** 3
+        if norm != "jacobi":
+            c = self._preconditioned(R[self.mask])  # [n_active, w]
+            self.last_residual_sq = c.detach().T
+            return c.sum() / w
         R = R / diag.abs().clamp_min(1e-30)
         r2 = R[self.mask] ** 2  # [n_active, w]
         self.last_residual_sq = r2.detach().T
@@ -325,10 +384,13 @@ class ThermalGraphCache:
     """
 
     T_COL, K_COL = 4, 5
+    SOURCE_COLS = slice(-2, None)  # source pattern and source strength
 
     def __init__(self, trainer, problem_idx):
         problem = trainer.problems[problem_idx]
         gc = trainer.all_graph_creators[problem_idx]
+        # with a reference strength both source features are linear in the source
+        self.linear_source = gc.source_ref is not None
         dev = trainer.device
         self.problem = problem
         self.dev = dev
@@ -369,9 +431,14 @@ class ThermalGraphCache:
             return T.to(device=self.dev, dtype=torch.float32)
         return torch.as_tensor(np.asarray(T), dtype=torch.float32, device=self.dev)
 
-    def graph(self, T_full: torch.Tensor) -> Data:
-        """Graph for the full-node temperature ``T_full`` (float32, on the device)."""
+    def graph(self, T_full: torch.Tensor, source_scale: float = 1.0) -> Data:
+        """Graph for the full-node temperature ``T_full`` (float32, on the device), with
+        the source multiplied by ``source_scale``."""
         x = self.x0.clone()
+        if source_scale != 1.0:
+            if not self.linear_source:
+                raise ValueError("source scaling needs config['source_feature'] = 'linear'")
+            x[:, self.SOURCE_COLS] *= source_scale
         x[:, self.T_COL] = T_full[self.f2o]
         if self.k_args is not None:
             x[:, self.K_COL] = interp_clamped(
@@ -462,7 +529,13 @@ class EMPrecondLoss:
         if kind not in PRECOND_KINDS:
             raise ValueError(f"precond kind must be one of {PRECOND_KINDS}, got {kind!r}")
         self.kind, self.im_scale = kind, float(im_scale)
-        Kr, Ki = fem.bilinear_form
+        if isinstance(fem.bilinear_form, (tuple, list)):
+            Kr, Ki = fem.bilinear_form
+        else:  # magnetostatics: real operator, called with a_im = 0
+            Kr = fem.bilinear_form
+            Ki = torch.sparse_coo_tensor(
+                torch.zeros((2, 0), dtype=torch.long, device=Kr.device),
+                torch.zeros(0, dtype=torch.float64, device=Kr.device), tuple(Kr.shape))
         self.dev = device
         self.free = fem._free_dofs_mask().to(device)
         free_np = self.free.cpu().numpy()

@@ -366,13 +366,13 @@ class PIMGNTrainerEM:
         configure_runtime(self.model, config, self.device)
 
         # Physics loss norm: "mass" = ||r||^2_{M_L^-1} (paper), "precond" = r^T P r with
-        # P = (K_re + K_im)_ff^-1 (label-free, much better conditioned; complex A only).
+        # P = (K_re + K_im)_ff^-1 (label-free, much better conditioned; A formulations only).
         self.em_loss = str(config.get("em_loss", "mass")).lower()
         if self.em_loss not in {"mass", "precond"}:
             raise ValueError("em_loss must be 'mass' or 'precond'.")
-        if self.em_loss == "precond" and (self.is_mixed or not self.is_complex):
+        if self.em_loss == "precond" and self.is_mixed:
             raise NotImplementedError(
-                "em_loss='precond' is implemented for the complex A formulation only."
+                "em_loss='precond' is implemented for the A formulations only."
             )
         self._precond = {}
 
@@ -630,9 +630,18 @@ class PIMGNTrainerEM:
                 dtype=torch.float64
             )
 
-            residual = fem_solver.compute_energy_loss(
-                prediction_full_real,
-            )
+            if self.em_loss == "precond":
+                if dirichlet_vals_tensor is not None:
+                    prediction_full_real[dirichlet_mask] = dirichlet_vals_tensor[
+                        dirichlet_mask
+                    ].to(dtype=torch.float64)
+                residual = self._precond_for(problem_idx)(
+                    prediction_full_real, torch.zeros_like(prediction_full_real)
+                )
+            else:
+                residual = fem_solver.compute_energy_loss(
+                    prediction_full_real,
+                )
 
         return residual
 

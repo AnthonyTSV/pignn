@@ -2,7 +2,8 @@
 
 Left and middle: relative error of A against FEM, checked every 100 epochs, for the published
 run and for the loss x schedule grid of optimisation/run_revision.py ("gate", three seeds:
-median line, min-max band). Right: thermal training loss, running median over 101 epochs.
+median line, min-max band). Right: thermal training loss, running median over 101 epochs
+(retrained TEAM model: three seeds, median line and min-max band).
 Reads the training_log.json files only.
 
     python verification_plots/revision_convergence.py [out.pdf]
@@ -79,11 +80,15 @@ def main():
     for run, c, ls in [
         (PAPER / "thermal_ih_problem", INK, "--"),
         (PAPER / "thermal_team_36_problem", INK, "-"),
-        (REV / "thermal_team" / "thermal_team_exp_s0", GREEN, "-"),
     ]:
         ep, y = thermal_loss(run)
         ax.plot(ep, y, color=c, ls=ls, lw=1.2)
         print(f"{run.name}: smoothed loss {y[0]:.3g} -> {y[-1]:.3g}")
+    seeds = [thermal_loss(REV / "thermal_team" / f"thermal_team_exp_s{s}") for s in (0, 1, 2)]
+    Y = np.array([y for _, y in seeds])
+    ax.fill_between(seeds[0][0], Y.min(0), Y.max(0), color=GREEN, alpha=0.18, lw=0)
+    ax.plot(seeds[0][0], np.median(Y, 0), color=GREEN, lw=1.2)
+    print(f"retrained TEAM thermal: smoothed loss ends at {np.round(Y[:, -1], 5)}")
     ax.set_title("(c) Thermal")
     ax.set_xlim(50, 3e4)
     ax.set_ylim(3e-6, 0.5)

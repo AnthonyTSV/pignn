@@ -154,6 +154,55 @@ class PIMGNTrainer:
 
         self.noise_sigma = config.get("noise_sigma", 1e-2)
 
+        # Norm of the thermal residual: "jacobi" (default), "energy" or "l2", see
+        # FastThermalResidual. The last two need the fast path.
+        self.thermal_loss = str(config.get("thermal_loss", "jacobi")).lower()
+        if self.thermal_loss != "jacobi" and not config.get("fast_path", True):
+            raise ValueError("thermal_loss other than 'jacobi' needs the fast path.")
+
+        # Gradient clipping: norm limit, or None / 0 to switch it off.
+        self.max_grad_norm = config.get("max_grad_norm", 1.0)
+        self._grad_exceeded = None  # steps of this epoch whose norm was above the limit
+        self._grad_steps = 0
+
+        # Random source scaling (label-free): every epoch, each problem's volumetric source
+        # is multiplied by a factor drawn from source_scale_range, in the graph input and in
+        # the loss, for its whole trajectory. The factor is uniform in s^(1/power): power 2
+        # with s = (I / I_ref)^2 is uniform in the coil current I.
+        rng = config.get("source_scale_range", None)
+        self.source_scale_range = None if rng is None else (float(rng[0]), float(rng[1]))
+        self.source_scale_power = float(config.get("source_scale_power", 1.0))
+        # Divide each problem's loss by the (scaled) strength of its source, squared, so that
+        # weakly heated settings count as much as strongly heated ones.
+        self.source_weighting = bool(config.get("source_weighting", False))
+        self._source_scale = {}  # problem index -> factor of the current epoch
+        self._source_rms = {}
+        self._source_rms_ref = None
+        # Source features: "log10" (default) or "linear" in q / source_ref.
+        source_feature = str(config.get("source_feature", "log10")).lower()
+        if source_feature not in {"log10", "linear"}:
+            raise ValueError("source_feature must be 'log10' or 'linear'.")
+        source_ref = None
+        if source_feature == "linear":
+            source_ref = config.get("source_ref", None)
+            if source_ref is None:
+                source_ref = max(
+                    (float(np.abs(np.asarray(p.source_function)).max())
+                     for p in problems if getattr(p, "source_function", None) is not None),
+                    default=1.0,
+                )
+            source_ref = float(source_ref)
+            config["source_ref"] = source_ref  # needed again to evaluate the checkpoint
+        if self.source_scale_range is not None:
+            if source_feature != "linear" or not config.get("fast_path", True):
+                raise ValueError(
+                    "source_scale_range needs source_feature='linear' and the fast path."
+                )
+            if not 0 < self.source_scale_range[0] <= self.source_scale_range[1]:
+                raise ValueError("source_scale_range must satisfy 0 < low <= high.")
+            if config["data_loss"]:
+                raise ValueError("source_scale_range has no labels: physics loss only.")
+
         # Create FEM solvers for physics-informed loss computation for all problems
         self.all_fem_solvers: List[FEMSolver] = []
         for problem in problems:
@@ -174,6 +223,7 @@ class PIMGNTrainer:
                 connectivity_method="fem",
                 fes=self.all_fem_solvers[i].fes,
             )
+            gc.source_ref = source_ref
             self.all_graph_creators.append(gc)
 
         # Prepare sample data to determine input/output dimensions using first problem
@@ -438,11 +488,15 @@ class PIMGNTrainer:
                         self.all_fem_solvers[problem_idx],
                         self.problems[problem_idx],
                         self.device,
+                        norm=self.thermal_loss,
                     )
                 if self.config.get("verify_fast_path", True):
                     self._verify_fast_path(problem_idx, cache, loss)
                 self._fast[problem_idx] = (cache, loss)
             except Exception as exc:  # fall back rather than train on a wrong path
+                if (self.source_scale_range is not None or self.source_weighting
+                        or self.thermal_loss != "jacobi"):
+                    raise  # the reference path has none of these features
                 print(
                     f"[fast path] problem {problem_idx}: disabled ({exc}); "
                     "using the reference path."
@@ -492,11 +546,35 @@ class PIMGNTrainer:
             l_ref = self._physics_loss_reference(
                 pred, T_t, problem.time_config.dt, problem_idx, aux, nm
             )
-            l_fast = fast_loss.loss(pred, T_t, f2o)
+            l_fast = fast_loss.loss(pred, T_t, f2o, norm="jacobi")
         rel = float((l_fast - l_ref).abs() / l_ref.abs().clamp_min(1e-300))
         if not rel < rtol:
             raise RuntimeError(f"GPU physics loss differs from reference (rel {rel:.2e})")
         print(f"[fast path] problem {problem_idx}: verified (loss rel. diff {rel:.1e})")
+
+    def _clip_gradients(self):
+        """Clip the gradient norm (if enabled) and count the steps above the limit."""
+        limit = float(self.max_grad_norm or 0.0)
+        norm = torch.nn.utils.clip_grad_norm_(
+            self.model.parameters(), max_norm=limit if limit > 0 else float("inf")
+        )
+        above = (norm > (limit if limit > 0 else 1.0)).long()
+        self._grad_exceeded = above if self._grad_exceeded is None else self._grad_exceeded + above
+        self._grad_steps += 1
+
+    def _draw_source_scales(self, problem_indices):
+        if self.source_scale_range is None:
+            return {}
+        p = self.source_scale_power
+        lo, hi = (v ** (1.0 / p) for v in self.source_scale_range)
+        return {i: float(np.random.uniform(lo, hi) ** p) for i in problem_indices}
+
+    def _source_weight(self, problem_idx) -> float:
+        """Loss weight (reference strength / strength of this problem's scaled source)^2."""
+        rms = self._source_rms.get(problem_idx, 0.0)
+        if rms <= 0.0:
+            return 1.0
+        return (self._source_rms_ref / (self._source_scale.get(problem_idx, 1.0) * rms)) ** 2
 
     def compute_physics_informed_loss(
         self,
@@ -521,9 +599,10 @@ class PIMGNTrainer:
                 predictions_bundled_free,
                 t_cur,
                 node_mapping["free_to_original"].to(self.device),
+                source_scale=self._source_scale.get(problem_idx, 1.0),
             )
             self.last_residuals = fast_loss.last_residual_sq
-            return loss
+            return loss * self._source_weight(problem_idx)
         return self._physics_loss_reference(
             predictions_bundled_free,
             t_current,
@@ -726,7 +805,7 @@ class PIMGNTrainer:
         total_loss = self.physics_weight * physics_loss + data_weight * data_loss
 
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self._clip_gradients()
         self.optimizer.step()
 
         # Convert bundled predictions to numpy for next iteration
@@ -759,7 +838,9 @@ class PIMGNTrainer:
         T = cache.as_state(t_current)
         # Noise injection (paper Sec. 2.4): only the graph input is perturbed.
         T_graph = T + self.noise_sigma * torch.randn_like(T)
-        predictions_bundled_free = self.model.forward(cache.graph(T_graph))
+        predictions_bundled_free = self.model.forward(
+            cache.graph(T_graph, self._source_scale.get(problem_idx, 1.0))
+        )
 
         dt = problem.time_config.dt
         physics_loss = torch.tensor(0.0, device=self.device, dtype=torch.float64)
@@ -780,7 +861,7 @@ class PIMGNTrainer:
 
         total_loss = self.physics_weight * physics_loss + data_weight * data_loss
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self._clip_gradients()
         self.optimizer.step()
 
         pred = predictions_bundled_free.detach()
@@ -794,7 +875,10 @@ class PIMGNTrainer:
         for pd, cache in zip(problem_data, caches):
             T = cache.as_state(pd["t_current"])
             states.append(T)
-            graphs.append(cache.graph(T + self.noise_sigma * torch.randn_like(T)))
+            graphs.append(cache.graph(
+                T + self.noise_sigma * torch.randn_like(T),
+                self._source_scale.get(pd["problem_idx"], 1.0),
+            ))
         batched = Batch.from_data_list(graphs)
         batched_prediction = self.model.forward(batched)
         ptr = batched.ptr
@@ -828,7 +912,7 @@ class PIMGNTrainer:
         n_batch = len(problem_data)
         total_loss = total_loss / n_batch
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self._clip_gradients()
         self.optimizer.step()
         self._last_data_loss = total_loss_data / n_batch
         return total_loss.item(), next_states
@@ -991,7 +1075,7 @@ class PIMGNTrainer:
         total_loss = total_loss / n_batch
 
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self._clip_gradients()
         self.optimizer.step()
 
         self._last_data_loss = total_loss_data / n_batch
@@ -1041,6 +1125,16 @@ class PIMGNTrainer:
         data_weight_init = self.data_weight_init
         data_weight_decay = self.data_weight_decay
 
+        if self.source_weighting and self.use_physics_loss:
+            self._source_rms = {
+                i: self._fast_for(i)[1].source_rms() for i in train_problems_indices
+            }
+            # The preconditioned norms are taken relative to the source, so the loss is
+            # dimensionless and equals 1 for a model that predicts no heating.
+            self._source_rms_ref = 1.0 if self.thermal_loss != "jacobi" else float(
+                np.sqrt(np.mean(np.square(list(self._source_rms.values()))))
+            )
+
         for epoch in range(self.start_epoch, self.config["epochs"]):
             epoch_start = time.time()
             epoch_losses = []
@@ -1050,6 +1144,8 @@ class PIMGNTrainer:
             # Shuffle training problems for each epoch
             shuffled_train_indices = train_problems_indices.copy()
             np.random.shuffle(shuffled_train_indices)
+            self._source_scale = self._draw_source_scales(train_problems_indices)
+            self._grad_exceeded, self._grad_steps = None, 0
 
             if batch_size > 1 and len(shuffled_train_indices) > 1:
                 # Batched training: iterate temporal windows, batch across problems
@@ -1136,6 +1232,11 @@ class PIMGNTrainer:
                 np.mean(epoch_data_losses) if epoch_data_losses else 0.0
             )
             self.losses.append(avg_epoch_loss)
+            self._source_scale = {}  # validation and rollouts use the unscaled source
+            if self._grad_steps:
+                self.logger.log_data["training_history"].setdefault("clip_fraction", []).append(
+                    float(self._grad_exceeded) / self._grad_steps
+                )
 
             # Validation (if validation problems are provided and ground truth is available)
             val_loss = None

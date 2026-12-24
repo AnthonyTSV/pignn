@@ -347,6 +347,7 @@ def _build_node_features(
     n_nodes: int,
     device: torch.device = None,
     k_table_ref_values: Optional[np.ndarray] = None,
+    source_ref: Optional[float] = None,
 ) -> torch.Tensor:
     """
     Build node feature matrix according to PI-MGN methodology.
@@ -369,6 +370,11 @@ def _build_node_features(
         Shape ``(N_ref,)``.  k sampled at fixed reference temperatures.
         When provided, the material slot is expanded to include both the
         instantaneous ``k(T_current)`` and the static reference samples.
+    source_ref : float, optional
+        Reference source strength q_ref. When given, the two source features become
+        q / q_ref and max|q| / q_ref, both linear in the source. The default (None)
+        keeps q / max|q| and log10(max|q| + 1), in which a 20 % change of the source
+        only moves the last feature by 0.08.
     """
     if device is None:
         device = node_types.device
@@ -462,13 +468,15 @@ def _build_node_features(
             )
         source_tensor_raw = source_tensor_raw.reshape(n_nodes)
         source_scale = torch.max(torch.abs(source_tensor_raw))
-        source_scale_safe = torch.clamp(source_scale, min=1.0)
-        source_tensor = (source_tensor_raw / source_scale_safe).unsqueeze(1)
+        if source_ref is not None:
+            source_tensor = (source_tensor_raw / float(source_ref)).unsqueeze(1)
+            scale_value = source_scale.item() / float(source_ref)
+        else:
+            source_scale_safe = torch.clamp(source_scale, min=1.0)
+            source_tensor = (source_tensor_raw / source_scale_safe).unsqueeze(1)
+            scale_value = torch.log10(source_scale + 1.0).item()
         source_scale_feature = torch.full(
-            (n_nodes, 1),
-            torch.log10(source_scale + 1.0).item(),
-            dtype=torch.float32,
-            device=device,
+            (n_nodes, 1), scale_value, dtype=torch.float32, device=device
         )
     else:
         source_tensor = torch.zeros(n_nodes, 1, device=device)  # Default: no source
@@ -601,6 +609,10 @@ class GraphCreator:
         self.robin_names = robin_names or []
         self.connectivity_method = connectivity_method
 
+        # Reference source strength of the source features (see _build_node_features);
+        # set by the trainer when config["source_feature"] == "linear".
+        self.source_ref = None
+
         # --- Pre-compute static graph structure (mesh-dependent, unchanging) ---
         self._pos, self._pnum_to_idx = _build_point_index_map(mesh)
         self._n_nodes = len(self._pos)
@@ -681,6 +693,7 @@ class GraphCreator:
             n_nodes,
             device,
             k_table_ref_values=k_table_ref_values,
+            source_ref=self.source_ref,
         )
 
         # Build edge features using cached static geometry + dynamic temp diff

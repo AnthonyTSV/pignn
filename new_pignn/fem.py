@@ -162,6 +162,20 @@ class FEMSolver:
             dtype=torch.bool,
         )
 
+    def source_load_vector(self) -> torch.Tensor:
+        """The volumetric-source part of ``neumann_vec`` (which also holds boundary loads)."""
+        source_cf = getattr(self.problem, "source_coefficient", None)
+        source_nodal = getattr(self.problem, "source_function", None)
+        if source_cf is None and source_nodal is None:
+            return torch.zeros_like(self.neumann_vec)
+        if source_cf is None:
+            source_cf = ng.GridFunction(self.fes)
+            source_cf.vec.FV().NumPy()[:] = source_nodal
+        form = ng.LinearForm(self.fes)
+        form += self._jac() * source_cf * self.fes.TestFunction() * self._dx_region()
+        form.Assemble()
+        return torch.tensor(form.vec.FV().NumPy().copy(), dtype=torch.float64)
+
     def _extract_sparse_diagonal(self, sparse_mat: torch.Tensor) -> torch.Tensor:
         sparse_mat = sparse_mat.coalesce()
         indices = sparse_mat.indices()

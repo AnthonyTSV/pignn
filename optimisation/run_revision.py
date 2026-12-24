@@ -204,6 +204,11 @@ def eval_config(save_dir, ckpt, kind, **kw):
     if summ.is_file():  # a checkpoint from this runner: reuse its architecture
         model = json.loads(summ.read_text()).get("model", {})
         arch = {k: model[k] for k in ("hidden_dim", "num_layers") if k in model}
+    saved = Path(ckpt).parent / "run_config.json"
+    if saved.is_file():  # a checkpoint from final_runs.py: reuse its source features too
+        run = json.loads(saved.read_text())
+        arch.update({k: run[k] for k in ("hidden_dim", "num_layers", "source_feature",
+                                         "source_ref") if run.get(k) is not None})
     make = em_config if kind == "em" else thermal_config
     cfg = make(save_dir, o, resume_from=str(ckpt), **arch, **kw)
     if kind == "em":
@@ -264,11 +269,34 @@ def train_em(problems, cfg, out: Path, extra: dict):
         "epochs_to": {f"{p}pct": first_epoch_below(hist, p / 100) for p in (10, 5, 3, 2, 1)},
         "l2_history": hist,
     }
+    q = [source_error(p, a, b) for p, a, b in zip(problems, pred, gt)]
+    if all(v is not None for v in q):
+        summary["source_l2_pct_per_problem"] = q
+        summary["source_l2_pct"] = float(np.mean(q))
     pre = getattr(tr, "_precond", None)
-    if pre:  # cost of building P, against one sparse factorisation of the complex FEM matrix
+    if pre and getattr(problems[idx[0]], "complex", False):  # cost of building P, against one sparse factorisation of the complex FEM matrix
         summary["precond_build_s"] = [float(p.build_s) for _, p in sorted(pre.items())]
         summary["fem_factor_s"] = fem_factor_time(tr.all_fem_solvers[idx[0]])
     return summary
+
+
+def workpiece_nodes(mesh):
+    """Boolean mask of the vertices that belong to a workpiece element."""
+    import numpy as np
+
+    mask = np.zeros(mesh.nv, dtype=bool)
+    for el in mesh.ngmesh.Elements2D():
+        if mesh.ngmesh.GetMaterial(el.index) == "mat_workpiece":
+            mask[[v.nr - 1 for v in el.vertices]] = True
+    return mask
+
+
+def source_error(em, A_sur, A_fem):
+    """Relative l2 error [%] of the nodal Joule heat in the workpiece; None without one."""
+    if not getattr(em, "complex", False) or not getattr(em, "sigma_workpiece", 0):
+        return None
+    wp, n = workpiece_nodes(em.mesh), em.mesh.nv
+    return 100 * rel_l2(nodal_joule(A_sur, em, n)[wp], nodal_joule(A_fem, em, n)[wp])
 
 
 def fem_factor_time(fem, reps=3):
