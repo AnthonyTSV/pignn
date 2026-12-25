@@ -595,6 +595,10 @@ def create_temp_dependent_material_problem():
     )
     return problem.get_problem()
 
+# NGSolve's reference coordinates of the corners of a triangle and a quadrilateral
+REFERENCE_CORNERS = {3: ((1, 0), (0, 1), (0, 0)), 4: ((0, 0), (1, 0), (1, 1), (0, 1))}
+
+
 def get_source_function(mesh, heat_source, n_nodes):
     source_function = np.zeros(n_nodes, dtype=np.float64)
     ngmesh = mesh.ngmesh
@@ -610,7 +614,16 @@ def get_source_function(mesh, heat_source, n_nodes):
                 if mat_name == "mat_workpiece":
                     p = ngmesh.Points()[v.nr].p
                     x, y = p[0], p[1]
-                    q_val = heat_source(mesh(x, y))
+                    try:
+                        q_val = heat_source(mesh(x, y))
+                    except Exception:
+                        # The point search can miss a vertex, mostly on the axis of fine
+                        # meshes: evaluate at that corner of this element instead.
+                        el = mesh[ng.ElementId(ng.VOL, i)]
+                        corner = [w.nr for w in el.vertices].index(node_idx)
+                        ref = REFERENCE_CORNERS[len(el.vertices)][corner]
+                        trafo = mesh.GetTrafo(el)  # keep it alive while the point is used
+                        q_val = heat_source(trafo(*ref))
                     source_function[node_idx] = q_val
     return source_function
 

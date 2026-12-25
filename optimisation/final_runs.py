@@ -63,6 +63,16 @@ VARIANTS = {  # E5: one change each against the recipe
 }
 I_REF = 5000.0  # parametric model: one problem per frequency at this current, Q ~ I^2
 PARAM = dict(source_scale_range=[(2000.0 / I_REF) ** 2, 1.0], source_scale_power=2.0, batch_size=2)
+# Follow-up on the parametric models. In E4 every training mesh belonged to one frequency, so both
+# models could read the frequency off the mesh. E9 ("onemesh"): one mesh for all frequencies.
+# E10 ("mixed"): random meshes that say nothing about the frequency, and eight TEAM 36 meshes.
+# Never trained on: the meshes of the held-out settings, and TEAM scales 0.7, 0.35 and 0.25.
+ONE_MESH = (2e-3, 5000.0)  # workpiece element size [m], frequency the skin layers are made for [Hz]
+MIXED_H, MIXED_LAYERS = (1.6e-3, 2.4e-3), (1800.0, 6200.0)  # ranges of the same two numbers
+MIXED_EPOCHS, MIXED_BATCH = 4000, 4  # 40 steps per epoch: as many steps as E4
+MULTI_SCALES = (1.0, 0.95, 0.85, 0.8, 0.65, 0.6, 0.55, 0.5)
+MULTI_EPOCHS = 2500  # as many steps as E7
+SWAP_AXIS = [2000.0 + 500.0 * k for k in range(8)]  # mesh and source frequencies of the swap test
 RESPONSE = [0.8, 0.9, 1.1, 1.2]  # source factors of the response test
 GATE_RESPONSE, GATE_ERROR = 0.10, 2.0  # E1: within 10 % of FEM at +-20 %, final error < 2 %
 MESH_SCALES = [1.0, 0.7, 0.5, 0.35, 0.25]
@@ -99,6 +109,89 @@ def em_problem(case, mesh=None):
         if case.startswith("skin"):
             return ep.eddy_current_problem_different_mu_r(mu_r_workpiece=int(case[4:]))
     raise ValueError(case)
+
+
+def param_mesh(h_workpiece, layer_frequency):
+    """Mesh of the parametric case for any element size of the workpiece and any frequency of
+    its skin layers. (2 mm, f) is the mesh of ``create_ih_problem_curr_freq`` at f."""
+    from new_pignn import ih_geometry_and_mesh as gm
+    from new_pignn.mesh_utils import get_fixed_skin_layer_thicknesses
+
+    with R.quiet():
+        return gm.IHGeometryAndMesh(
+            gm.BilletParams(diameter=0.030, height=0.070),
+            gm.RectangularInductorParams(coil_inner_diameter=0.050, coil_height=0.040,
+                                         winding_count=1, profile_width=0.007, profile_height=0.007),
+            h_workpiece=h_workpiece, h_air=60e-3, h_coil=1e-3,
+            workpiece_boundary_layer_thicknesses=get_fixed_skin_layer_thicknesses(
+                frequency=layer_frequency, mu_r=100, sigma=6289308)).generate()
+
+
+def param_em(mesh, current, frequency):
+    """``R.param_em_problem`` (mu_r = 100) on a mesh of our choice."""
+    from new_pignn import em_eddy_problems as ep
+
+    mat, names = ep.MaterialPropertiesEM, ["bc_air", "bc_axis", "bc_workpiece_left"]
+    with R.quiet():
+        return ep.GenericEddyCurrentProblem(
+            mesh, names, {k: 0 for k in names}, A_star=3.4e-3, coil_area=0.007 * 0.007,
+            material_properties={"mat_workpiece": mat(mu=100, sigma=6289308),
+                                 "mat_air": mat(mu=1.0, sigma=0), "mat_coil": mat(mu=1.0, sigma=0)},
+        ).get_problem(current=float(current), frequency=float(frequency))
+
+
+def joule(em, A):
+    """Nodal Joule source of a potential, zero outside the workpiece."""
+    import numpy as np
+
+    return np.where(R.workpiece_nodes(em.mesh), R.nodal_joule(A, em, em.mesh.nv), 0.0)
+
+
+def param_problem(mesh, current, frequency):
+    """``create_ih_problem_curr_freq`` on a mesh of our choice."""
+    from new_pignn.containers import ConvectionBC, MaterialPropertiesHeat, TimeConfig
+    from new_pignn.thermal_problems import GenericHeatEquationProblem
+
+    em = param_em(mesh, current, frequency)
+    with R.quiet():
+        return GenericHeatEquationProblem(
+            mesh=mesh, time_config=TimeConfig(dt=0.05, t_final=5),
+            boundary_conditions={f"bc_workpiece_{k}": ConvectionBC(value=(10, 20))
+                                 for k in ("top", "right", "bottom")},
+            material_properties=MaterialPropertiesHeat(rho=7870, cp=461, k=86),
+            initial_condition=22.0, thermal_domain_materials=["mat_workpiece"],
+            source_function=joule(em, fem_A(em)), axisymmetric=True, mesh_type="ih_mesh").get_problem()
+
+
+def train_meshes(plan, freqs, n=16):
+    """[(source frequency, mesh)] of the training problems of E9 and E10."""
+    if plan == "onemesh":
+        mesh = param_mesh(*ONE_MESH)
+        return [(f, mesh) for f in freqs]
+    return [(f, param_mesh(h, layer)) for f, h, layer in mixed_design(freqs, n)]
+
+
+def test_mesh(plan, frequency):
+    """Where a plan is tested: its one mesh, or the usual mesh of that frequency."""
+    return param_mesh(*ONE_MESH) if plan == "onemesh" else param_mesh(2e-3, frequency)
+
+
+def mixed_design(freqs, n=16):
+    """(source frequency, element size, skin-layer frequency) of every problem. The sources of
+    one frequency get one mesh from each part of both mesh ranges, so that neither says
+    anything about the source. The meshes do not depend on the seed of the training."""
+    import numpy as np
+
+    rng, m = np.random.default_rng(0), n // len(freqs)
+
+    def spread(lo, hi):  # [frequency, problem]: one draw per frequency in each of m parts
+        x = np.empty((len(freqs), m))
+        for part in range(m):  # the draws of one part are shuffled over the frequencies
+            x[:, part] = (part + (rng.permutation(len(freqs)) + rng.random(len(freqs))) / len(freqs)) / m
+        return lo + (hi - lo) * np.array([rng.permutation(row) for row in x])
+
+    h, layer = spread(*MIXED_H), spread(*MIXED_LAYERS)
+    return [(f, float(h[i, j]), float(layer[i, j])) for i, f in enumerate(freqs) for j in range(m)]
 
 
 def active_nodes(problem):
@@ -341,6 +434,92 @@ def job_param(out, opts, seed=0):
     return res
 
 
+def job_param_plan(out, opts, plan, seed=0):
+    """E9, E10: the thermal model of E4, trained on one mesh or on random meshes."""
+    freqs, mixed = (R.GRID[:2] if opts.smoke else R.GRID), plan == "mixed"
+    problems = [param_problem(mesh, I_REF, f)
+                for f, mesh in train_meshes(plan, freqs, 4 if opts.smoke else 16)]
+    tr, res = train_thermal(problems, out, opts, opts.epochs or (MIXED_EPOCHS if mixed else 8000), seed,
+                            **{**PARAM, **(dict(batch_size=MIXED_BATCH) if mixed else {})})
+    return dict(res, plan=plan, nodes_train=[p.mesh.nv for p in problems])
+
+
+def job_em_plan(out, opts, plan, seed=0):
+    """E9, E10: the parametric electromagnetic model (four currents x four frequencies),
+    trained on one mesh or with a random mesh for each of the 16 settings."""
+    if (out / "training_log.json").is_file():
+        (out / "training_log.json").unlink()  # own log of an unfinished run
+    freqs = R.GRID[:2] if opts.smoke else R.GRID
+    pairs = train_meshes(plan, freqs, 4 * len(freqs))
+    if plan == "onemesh":
+        pairs = [pair for pair in pairs for _ in R.GRID]
+    problems = [param_em(mesh, R.GRID[k % 4], f) for k, (f, mesh) in enumerate(pairs)]
+    cfg = R.em_config(out, argparse.Namespace(
+        epochs=opts.epochs or 10000, compile=opts.compile, tf32=False),
+        em_loss="precond", schedule="cosine", seed=seed, batch_size=2)
+    return R.train_em(problems, cfg, out, dict(plan=plan, seed=seed,
+                                               nodes_train=[p.mesh.nv for p in problems]))
+
+
+def param_ckpts(plan, seed):
+    """(electromagnetic, thermal) checkpoints of a plan; the first plan has one EM model."""
+    if plan == "param":
+        return R.ckpt_of("param_em", "param_em_precond_cosine_s0"), OUT / f"param_s{seed}" / CKPT
+    return OUT / f"em_{plan}_s{seed}" / CKPT, OUT / f"param_{plan}_s{seed}" / CKPT
+
+
+def chain_point(mesh, current, frequency, em_ck, th_ck, out):
+    """Both models at one setting on one mesh, alone and chained, against the FEM chain."""
+    em, th = param_em(mesh, current, frequency), param_problem(mesh, current, frequency)
+    wp, A = active_nodes(th), fem_A(em)
+    A_sur = em_model(em, em_ck, out).predict(0)
+    q, q_sur = joule(em, A), joule(em, A_sur)
+    tr, T = thermal_model(th, th_ck, out), fem_T(th, q)[:, wp]
+    return dict(current=current, frequency=frequency, n_nodes=mesh.nv, q_max=float(q.max()),
+                em_A_l2_pct=100 * R.rel_l2(A_sur, A), source_l2_pct=100 * R.rel_l2(q_sur[wp], q[wp]),
+                thermal_with_fem_source=R.t_metrics(surrogate_T(tr, 0, q)[:, wp], T),
+                chain=R.t_metrics(surrogate_T(tr, 0, q_sur)[:, wp], T))
+
+
+def job_points(out, opts, plan, seed=0):
+    """E9, E10: the held-out settings and the whole range of 2-5.5 kA and kHz in steps of 0.5."""
+    em_ck, th_ck = param_ckpts(plan, seed)
+    axis = SWAP_AXIS[::7] if opts.smoke else SWAP_AXIS
+    meshes = {f: test_mesh(plan, f) for f in axis}
+    rows = [chain_point(meshes[f], i, f, em_ck, th_ck, out) for f in axis for i in axis]
+    at = {(r["current"], r["frequency"]): r for r in rows}
+    held = [dict(at[i, f], kind=kind) for i, f, kind in R.HELDOUT_CASES if (i, f) in at]
+    return dict(plan=plan, seed=seed, heldout=held, map=rows)
+
+
+def job_swap(out, opts, plan="param", seed=0):
+    """Mesh made for one frequency, source of another, 3 kA: do the models follow the source or
+    recognise the mesh? Also how the peak temperature rise grows with f (exponent of a fit)."""
+    import numpy as np
+
+    em_ck, th_ck = param_ckpts(plan, seed)
+    axis, rows, exponents = SWAP_AXIS[::7] if opts.smoke else SWAP_AXIS, [], []
+    for fm in axis:
+        mesh = param_mesh(2e-3, fm)
+        part = [dict(chain_point(mesh, 3000.0, fs, em_ck, th_ck, out), mesh_f=fm) for fs in axis]
+        rise = lambda k: [r["thermal_with_fem_source"][k] - 22.0 for r in part]
+        fit = lambda y: float(np.polyfit(np.log(axis), np.log(y), 1)[0])
+        exponents.append(dict(mesh_f=fm, fem=fit(rise("Tmax_fem")), sur=fit(rise("Tmax_sur")),
+                              q_max=fit([r["q_max"] for r in part])))
+        rows += part
+
+    def mean(value, same):
+        v = [value(r) for r in rows if r["mesh_f"] in R.GRID and r["frequency"] in R.GRID
+             and (r["mesh_f"] == r["frequency"]) == same]
+        return float(np.mean(v)) if v else None
+
+    res = dict(plan=plan, seed=seed, rows=rows, exponents=exponents)
+    for name, value in (("A", lambda r: r["em_A_l2_pct"]), ("Q", lambda r: r["source_l2_pct"]),
+                        ("T", lambda r: r["thermal_with_fem_source"]["spacetime_T_l2_pct"])):
+        res[f"{name}_own_pct"], res[f"{name}_swapped_pct"] = mean(value, True), mean(value, False)
+    return res
+
+
 def heldout(out, thermal_ckpt, cases):
     """EM surrogate -> source -> thermal surrogate against FEM at the given (I, f)."""
     o = argparse.Namespace(thermal_ckpt=str(thermal_ckpt), em_ckpt=None)
@@ -378,16 +557,18 @@ def job_controlled_em(out, opts, case, seed=0):
     return R.train_em([problem], cfg, out, dict(case=case, seed=seed, n_nodes=problem.mesh.nv))
 
 
-def job_twomesh(out, opts, seed=0):
-    """E7: TEAM 36 thermal model trained on two meshes, evaluated on finer ones."""
+def job_multimesh(out, opts, seed=0, scales=(1.0, 0.5), epochs=10000, evaluate=True):
+    """E7, E10: TEAM 36 thermal model trained on several meshes, evaluated on finer ones."""
     from new_pignn.thermal_problems import ih_team_36_problem
 
     with R.quiet():
-        problems = [ih_team_36_problem(mesh_scale=s) for s in (1.0, 0.5)]
-    tr, res = train_thermal(problems, out, opts, opts.epochs or 10000, seed)
+        problems = [ih_team_36_problem(mesh_scale=s) for s in (scales[::len(scales) - 1] if opts.smoke else scales)]
+    tr, res = train_thermal(problems, out, opts, opts.epochs or epochs, seed)
     del tr
+    res["scales_train"] = list(scales)
     res["nodes_train"] = [p.mesh.nv for p in problems]
-    res["eval"] = mesh_transfer(out / CKPT, out, opts)
+    if evaluate:
+        res["eval"] = mesh_transfer(out / CKPT, out, opts)
     return res
 
 
@@ -532,6 +713,29 @@ def job_timing(out, opts, case):
     return res
 
 
+def job_timing_followup(out, opts):
+    """Training time per epoch of the E9 and E10 models, measured like the others."""
+    import numpy as np
+
+    o, res = argparse.Namespace(**{**vars(opts), "fresh": True}), dict(gpu=R.gpu_name(), models={})
+    for name, fn, kw, total, few in (
+            ("thermal_param_onemesh", job_param_plan, dict(plan="onemesh"), 8000, 40),
+            ("thermal_param_mixed", job_param_plan, dict(plan="mixed"), MIXED_EPOCHS, 24),
+            ("em_param_onemesh", job_em_plan, dict(plan="onemesh"), 10000, 60),
+            ("em_param_mixed", job_em_plan, dict(plan="mixed"), 10000, 60),
+            ("thermal_team_multimesh", job_multimesh,
+             dict(scales=MULTI_SCALES, epochs=MULTI_EPOCHS, evaluate=False), MULTI_EPOCHS, 12)):
+        sub = out / name
+        sub.mkdir(parents=True, exist_ok=True)
+        o.epochs = 4 if opts.smoke else few
+        with R.quiet():
+            fn(sub, o, **kw)
+        t = json.loads((sub / "training_log.json").read_text())["training_history"]["epoch_times"]
+        s = float(np.median(t[len(t) // 4:]))  # without the compile epochs
+        res["models"][name] = dict(epoch_s=s, epochs=total, hours=s * total / 3600)
+    return res
+
+
 def job_timing_training(out, opts):
     """Training time per epoch of every main model, one at a time on an idle machine; the
     times of the training jobs themselves are inflated by the jobs running next to them."""
@@ -612,7 +816,29 @@ def all_jobs():
     for c in CONTROLLED_EM:
         for s in SEEDS:
             add(f"controlled_{c}_s{s}", "E6", "train", job_controlled_em, case=c, seed=s)
-    add("team_twomesh_s0", "E7", "train", job_twomesh, seed=0)
+    add("team_twomesh_s0", "E7", "train", job_multimesh, seed=0)
+
+    # follow-up of 25 December, after the first 81 jobs: most important first again
+    for s in SEEDS:
+        add(f"param_onemesh_s{s}", "E9", "train", job_param_plan, plan="onemesh", seed=s)
+        add(f"em_onemesh_s{s}", "E9", "train", job_em_plan, plan="onemesh", seed=s)
+    for s in SEEDS[1:]:  # the TEAM comparisons had one seed
+        for v in ("noscale", "oldloss"):
+            model("E5", "train", "team", v, s)
+    for s in SEEDS:
+        add(f"param_mixed_s{s}", "E10", "train", job_param_plan, plan="mixed", seed=s)
+        add(f"em_mixed_s{s}", "E10", "train", job_em_plan, plan="mixed", seed=s)
+        add(f"team_multimesh_s{s}", "E10", "train", job_multimesh, seed=s, scales=MULTI_SCALES,
+            epochs=MULTI_EPOCHS)
+    for s in SEEDS:
+        add(f"swap_param_s{s}", "E9", "evaluate", job_swap, [f"param_s{s}"], plan="param", seed=s)
+    for plan, exp in (("onemesh", "E9"), ("mixed", "E10")):
+        for s in SEEDS:
+            both = [f"param_{plan}_s{s}", f"em_{plan}_s{s}"]
+            add(f"points_{plan}_s{s}", exp, "evaluate", job_points, both, plan=plan, seed=s)
+            if plan == "mixed":
+                add(f"swap_mixed_s{s}", exp, "evaluate", job_swap, both, plan=plan, seed=s)
+    add("timing_followup", "E9", "timing", job_timing_followup)
 
     for case in ("aluminium", "team"):
         for s in SEEDS:
@@ -634,7 +860,10 @@ def all_jobs():
 SMOKE_JOBS = ["aluminium_full_s0", "aluminium_l2_s0", "aluminium_oldloss_s0", "team_full_s0", "param_s0", "controlled_diffusion_s0",
               "controlled_kT_s0", "controlled_magnetostatic1_s0", "controlled_skin100_s0",
               "team_twomesh_s0", "chain_aluminium_s0", "chain_team_s0", "rollout_aluminium_s0",
-              "transfer_team_s0", "param_map", "old_models", "timing_aluminium", "timing_training"]
+              "transfer_team_s0", "param_map", "old_models", "timing_aluminium", "timing_training",
+              "param_onemesh_s0", "em_onemesh_s0", "param_mixed_s0", "em_mixed_s0",
+              "team_multimesh_s0", "swap_param_s0", "points_onemesh_s0", "points_mixed_s0",
+              "swap_mixed_s0", "timing_followup"]
 
 
 def stamp():
@@ -657,7 +886,7 @@ def select(opts):
     return jobs
 
 
-EXPERIMENTS = [f"E{k}" for k in range(1, 9)]
+EXPERIMENTS = [f"E{k}" for k in range(1, 11)]
 
 
 def child_command(name, opts):
@@ -788,7 +1017,7 @@ def check_inputs(jobs):
             need.setdefault(em_ckpt(j["kw"]["case"], j["kw"]["seed"]), []).append(j["name"])
         elif j["fn"] is job_timing:
             need.setdefault(em_ckpt(j["kw"]["case"], 0), []).append(j["name"])
-        elif j["fn"] in (job_param, job_param_map):
+        elif j["fn"] in (job_param, job_param_map) or j["kw"].get("plan") == "param":
             need.setdefault(R.ckpt_of("param_em", "param_em_precond_cosine_s0"), []).append(j["name"])
     missing = {p: names for p, names in need.items() if not p.is_file()}
     for p, names in missing.items():
@@ -920,28 +1149,56 @@ def summarise():
     doc += table("Figure 2: change of the final peak temperature [K]",
                  ["Case", "Variant", "Source factor", "FEM", "Surrogate"], rows)
 
-    r = seeds("param")
-    if r:
-        rows = []
+    for prefix, title in (("param", "Table 4a: unseen settings, one training mesh per frequency (E4)"),
+                          ("points_onemesh", "Table 4a: unseen settings, one mesh for all frequencies (E9)"),
+                          ("points_mixed", "Table 4a: unseen settings, trained on random meshes (E10)")):
+        r, rows = seeds(prefix), []
+        if not r:
+            continue
         for k, h in enumerate(r[0]["heldout"]):
             H = [x["heldout"][k] for x in r]
             rows.append([f"{h['current'] / 1e3:g} kA, {h['frequency'] / 1e3:g} kHz", h["kind"], len(H),
-                         pm([h.get("em_A_l2_pct")]), pm([h.get("source_l2_pct")]),
+                         *(pm(col(H if prefix != "param" else H[:1], m))  # E4 has one electromagnetic model
+                           for m in ("em_A_l2_pct", "source_l2_pct")),
                          pm(col(H, "thermal_with_fem_source", "spacetime_T_l2_pct")),
                          pm(col(H, "chain", "spacetime_T_l2_pct")), pm(col(H, "chain", "final_T_l2_pct"))])
-        doc += table("Table 4a: unseen operating points (E4)", ["Point", "Kind", "n", "A", "Q",
+        doc += table(title, ["Point", "Kind", "n", "A", "Q",
                      "T, FEM source, space-time", "T, chain, space-time", "T, chain, final"], rows)
-        doc += [f"Training range, 16 settings: mean {pm(col(r, 'train_spacetime_pct_mean'))}, "
-                f"largest {pm(col(r, 'train_spacetime_pct_max'))} (space-time).", ""]
+        if prefix == "param":
+            doc += [f"Training frequencies, 2-5 kA, 16 settings: mean {pm(col(r, 'train_spacetime_pct_mean'))}, "
+                    f"largest {pm(col(r, 'train_spacetime_pct_max'))} (T with FEM source, space-time).", ""]
+        else:  # 2 to 5 kA and kHz in steps of 0.5, split by whether the frequency was trained
+            for name, on in (("Training frequencies", True), ("Unseen frequencies", False)):
+                part = [[m for m in x["map"] if max(m["current"], m["frequency"]) <= 5000
+                         and (m["frequency"] in R.GRID) == on] for x in r]
+                avg = lambda f: pm([sum(map(f, v)) / len(v) for v in part if v])
+                top = lambda f: pm([max(map(f, v)) for v in part if v])
+                T = lambda m: m["chain"]["spacetime_T_l2_pct"]
+                doc += [f"{name}, 2-5 kA in steps of 0.5: chain mean {avg(T)}, largest {top(T)}; "
+                        f"A mean {avg(lambda m: m['em_A_l2_pct'])}, Q mean {avg(lambda m: m['source_l2_pct'])}.", ""]
 
     rows = []
-    for label, r in (("one mesh", seeds("transfer_team")), ("two meshes", seeds("team_twomesh"))):
+    for plan in ("param", "mixed"):
+        r = seeds(f"swap_{plan}")
+        if r:
+            exp = lambda k: pm([sum(e[k] for e in x["exponents"]) / len(x["exponents"]) for x in r])
+            pair = lambda k, x: f"{pm(col(x, k + '_own_pct'))} / {pm(col(x, k + '_swapped_pct'))}"
+            rows.append(["one mesh per frequency" if plan == "param" else "random meshes", len(r),
+                         *(pair(k, r[:1] if plan == "param" else r) for k in "AQ"), pair("T", r),
+                         exp("fem"), exp("sur"), exp("q_max")])
+    doc += table("Swap test: mesh and source of the same / of different training frequencies (E9, E10)",
+                 ["Trained on", "n", "A", "Q", "T, FEM source", "Exponent of f: peak rise, FEM",
+                  "peak rise, surrogate", "peak source"], rows)
+
+    rows = []
+    for label, r in (("one mesh", seeds("transfer_team")), ("two meshes", seeds("team_twomesh")),
+                     ("eight meshes", seeds("team_multimesh"))):
         for s in MESH_SCALES:
             e = [x["eval"][f"s{s}"] for x in r if f"s{s}" in x["eval"]]
             if e:
                 rows.append([label, len(e), s, e[0]["nodes"], pm(col(e, "spacetime_T_l2_pct")),
                              pm(col(e, "final_T_l2_pct"))])
-    doc += table("Table 4b: thermal TEAM 36 model on finer meshes (E7)",
+    doc += table("Table 4b: thermal TEAM 36 model on other meshes (E7, E10)",
                  ["Trained on", "n", "Mesh scale", "Nodes", "T space-time", "T final"], rows)
 
     rows = []
@@ -953,7 +1210,8 @@ def summarise():
     doc += table("Supplement S4: rollout length (E8)",
                  ["Case", "Horizon", "n", "T space-time", "T final", "Largest step"], rows)
 
-    rows, train = [], (S.get("timing_training") or {}).get("models", {})
+    rows, train = [], {**(S.get("timing_training") or {}).get("models", {}),
+                       **(S.get("timing_followup") or {}).get("models", {})}
     for case in ("aluminium", "team"):
         t = S.get(f"timing_{case}")
         if t:
@@ -968,6 +1226,16 @@ def summarise():
             if all(hours) and saved > 0:
                 rows.append([case, "break-even against the reference FEM", "-",
                              f"{3600 * sum(hours) / saved:,.0f} runs", "-"])
+            # the largest FEM time step that is at least as accurate as the surrogate
+            for key, what in (("spacetime_T_l2_pct", "space-time"), ("final_T_l2_pct", "final")):
+                ok = [f for f in t["fem_larger_dt"] if f[key] <= t["surrogate_accuracy"][key]]
+                if ok:
+                    f = max(ok, key=lambda f: f["dt"])
+                    gain = f["chain_s"][0] - t["surrogate_chain_s"][0]
+                    runs = f", break-even {3600 * sum(hours) / gain:,.0f} runs" if all(hours) and gain > 0 else ""
+                    rows.append([case, f"FEM matched in {what} error", f"{f['dt']:g}",
+                                 f"{f['chain_s'][0] / t['surrogate_chain_s'][0]:.1f} x the surrogate's time{runs}",
+                                 pm([f[key]])])
     doc += table("Table 5: end-to-end cost (E8)", ["Case", "Solver", "dt [s]", "Time [s]", "T space-time"], rows)
     doc += table("Training time, one job at a time (E8)", ["Model", "Epochs", "s per epoch", "Hours"],
                  [[k, m["epochs"], f"{m['epoch_s']:.3f}", f"{m['hours']:.2f}"] for k, m in train.items()])

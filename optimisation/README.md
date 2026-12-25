@@ -89,7 +89,7 @@ Training runs use `torch.compile` by default (`--no-compile`); TF32 is off unles
 
 ## Final reruns for the paper (`final_runs.py`)
 
-Experiments E1-E8 of `Padua_paper/paper_structure.md`, with one recipe for every thermal model.
+Experiments E1-E10 of `Padua_paper/paper_structure.md`, with one recipe for every thermal model.
 Runs from PowerShell, cmd or bash; results go to `results/final/<job>/`.
 
 ```bash
@@ -98,6 +98,10 @@ python optimisation/final_runs.py all        # E1 gate, then the rest; same comm
 python optimisation/final_runs.py status     # done / epoch reached
 python optimisation/final_runs.py summary    # results/final/tables.md
 ```
+
+E9 and E10 follow up on the parametric models, which could read the frequency off the mesh: `onemesh`
+trains both models on one mesh for all frequencies, `mixed` on random meshes. `swap_*` puts the source
+of one frequency on the mesh of another, `points_*` maps the errors over 2-5.5 kA and kHz.
 
 `all` stops after E1 if the thermal model does not follow its source (`--ignore-gate` continues).
 Needs `results/revision/gate/{aluminium,team}_precond_cosine_s{0,1,2}` and
