@@ -146,6 +146,7 @@ class Panel:
     rlim: tuple[float, float]
     r_ticks: tuple[float, ...]
     display_width_mm: float | None = None  # set for a radially stretched band
+    err_unit: str | None = None  # unit of the difference, if it is not that of the field
 
 
 def joule_heat(a_scaled: np.ndarray, sigma: float, freq: float, wp_nodes: np.ndarray):
@@ -252,7 +253,7 @@ def _draw(ax, tri, values, levels, cmap, rlim, zlim):
 
 def make_figure(mesh: MeshData, panels: list[Panel], rows: list[tuple[list[int], tuple[float, float]]],
                 scale_in_per_mm: float, out_path: Path, fig_width: float = 6.25,
-                gap_in: float = 0.04, gap_group: float = 0.16):
+                gap_in: float = 0.04, gap_group: float = 0.16, row_gap: float = 0.0):
     """rows: list of (panel indices, z-limits in mm). Every panel shares one length scale."""
     left, right = 0.40, 0.10
     top_pad, title_h = 0.04, 0.40
@@ -260,7 +261,7 @@ def make_figure(mesh: MeshData, panels: list[Panel], rows: list[tuple[list[int],
     cbar_block = 2 * (cbar_h + cbar_lab) + cbar_gap
 
     row_heights = [title_h + (zl[1] - zl[0]) * scale_in_per_mm + xlabel_h + cbar_block for _, zl in rows]
-    fig_h = top_pad + sum(row_heights) + 0.02
+    fig_h = top_pad + sum(row_heights) + row_gap * (len(rows) - 1) + 0.02
     fig = plt.figure(figsize=(fig_width, fig_h))
     stats = []
 
@@ -292,7 +293,7 @@ def make_figure(mesh: MeshData, panels: list[Panel], rows: list[tuple[list[int],
             fac, unit_lab = _sci_scale(vmax, p.unit)
             err = np.abs(p.sur - p.fem)
             emax = err[nodes].max()
-            efac, eunit_lab = _sci_scale(emax, p.unit)
+            efac, eunit_lab = _sci_scale(emax, p.err_unit or p.unit)
             levels = np.linspace(vmin * fac, vmax * fac, N_LEVELS + 1)
             elevels = np.linspace(0.0, emax * efac, N_LEVELS + 1)
 
@@ -361,7 +362,7 @@ def make_figure(mesh: MeshData, panels: list[Panel], rows: list[tuple[list[int],
                 "unit": p.unit,
             })
             x0 += gw + gap_group
-        y_top -= row_h
+        y_top -= row_h + row_gap
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=400)

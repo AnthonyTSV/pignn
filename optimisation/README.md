@@ -103,6 +103,14 @@ E9 and E10 follow up on the parametric models, which could read the frequency of
 trains both models on one mesh for all frequencies, `mixed` on random meshes. `swap_*` puts the source
 of one frequency on the mesh of another, `points_*` maps the errors over 2-5.5 kA and kHz.
 
+E11 repeats the `scaling` study of `run_revision.py` (time and memory against mesh size) with the losses
+of the final recipe. Above 12,000 unknowns (`precond_dense_limit`) both preconditioned losses replace
+the dense inverse on the GPU by a sparse factorisation on the CPU: same loss, same gradient.
+
+Paper figures and tables: `verification_plots/final_source_response.py`, `final_figures.py` and
+`final_tables.py` read the summaries of these runs; `final_extra_eval.py` evaluates the saved models once
+for the skin-layer figure and the Joule-source errors of the loss comparison (`results/final/extra`).
+
 `all` stops after E1 if the thermal model does not follow its source (`--ignore-gate` continues).
 Needs `results/revision/gate/{aluminium,team}_precond_cosine_s{0,1,2}` and
 `results/revision/param_em/param_em_precond_cosine_s0`, which are reused.

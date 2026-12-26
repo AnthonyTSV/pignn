@@ -489,6 +489,7 @@ class PIMGNTrainer:
                         self.problems[problem_idx],
                         self.device,
                         norm=self.thermal_loss,
+                        dense_limit=int(self.config.get("precond_dense_limit", 12000)),
                     )
                 if self.config.get("verify_fast_path", True):
                     self._verify_fast_path(problem_idx, cache, loss)

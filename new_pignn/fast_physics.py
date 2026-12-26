@@ -249,9 +249,13 @@ class FastThermalResidual:
     P is fixed, label-free and built once from the operator at the initial temperature. The
     Jacobi scaling barely sees smooth errors when conduction dominates: on the aluminium case
     0.01 K of mesh-scale noise costs 12 times more than a source that is 20 % too weak.
+
+    Up to ``dense_limit`` active nodes P is a dense inverse on the GPU, whose memory grows with
+    the square of the mesh size. Above it "energy" uses a sparse factorisation on the CPU
+    instead, as ``EMPrecondLoss`` does: the same loss and gradient, one solve per evaluation.
     """
 
-    def __init__(self, fem, problem, device, norm: str = "jacobi"):
+    def __init__(self, fem, problem, device, norm: str = "jacobi", dense_limit: int = 12000):
         if norm not in THERMAL_NORMS:
             raise ValueError(f"thermal loss must be one of {THERMAL_NORMS}, got {norm!r}")
         self.norm = norm
@@ -299,9 +303,22 @@ class FastThermalResidual:
         self.mask = free & torch.as_tensor(wp, dtype=torch.bool, device=device) if wp is not None else free
         self.bnd = fem._create_boundary_dofs_vector(problem, device, torch.float64)
         self.last_residual_sq = None
-        self.P = None
-        if norm != "jacobi":
-            on = torch.nonzero(self.mask).squeeze(1)
+        self.P = self.solver = None
+        on = torch.nonzero(self.mask).squeeze(1)
+        if norm != "jacobi" and len(on) > dense_limit:
+            if norm != "energy":
+                raise ValueError(f"thermal loss {norm!r} needs the dense inverse: more than "
+                                 f"{dense_limit} active nodes")
+            K0 = _to_scipy(K_rob)
+            if self.G is not None:
+                T0_t = torch.as_tensor(np.asarray(self._T0), dtype=torch.float64, device=device)
+                K0 = K0 + _to_scipy(self.G.sparse(T0_t))
+            keep = on.cpu().numpy()
+            M_ff = _to_scipy(M).tocsr()[keep][:, keep]
+            A = M_ff / self.dt + K0.tocsr()[keep][:, keep]
+            self.solver = spla.factorized((0.5 * (A + A.T)).tocsc())
+            self.capacity = float(M_ff.sum())
+        elif norm != "jacobi":
             K0 = K_rob.to_dense()
             if self.G is not None:
                 T0_t = torch.as_tensor(np.asarray(self._T0), dtype=torch.float64, device=device)
@@ -317,12 +334,17 @@ class FastThermalResidual:
         """Per-node contributions r * P r of [n_active, w] residuals, scaled to K^2 so that
         their sum over the nodes is the loss of one step."""
         scale = self.capacity / self.dt if self.norm == "energy" else self.capacity
+        if self.solver is not None:
+            r = R.detach().cpu().numpy()
+            Z = torch.from_numpy(np.column_stack([self.solver(r[:, j]) for j in range(r.shape[1])])).to(R)
+            # value r * P r; its sum has the gradient 2 P r, because P is symmetric
+            return (2.0 * R * Z - (R * Z).detach()) / scale
         return R * (self.P @ R) / scale
 
     def source_rms(self) -> float:
         """Strength of the source in the units of the loss: the square root of the loss that
         the source load alone produces."""
-        if self.P is not None:
+        if self.norm != "jacobi":
             return float(self._preconditioned(self.f_src[self.mask][:, None]).sum().sqrt())
         diag = self.M_diag / self.dt + self.K_rob_diag
         if self.G is not None:

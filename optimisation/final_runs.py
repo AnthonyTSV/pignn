@@ -736,6 +736,21 @@ def job_timing_followup(out, opts):
     return res
 
 
+def job_scaling(out, opts, kind, scale):
+    """E11: ``R.Scaling`` (time and peak memory against mesh size on the TEAM 36 geometry) with
+    the losses and features of the final recipe. Up to 12,000 unknowns the losses use a dense
+    inverse on the GPU, above that a sparse factorisation on the CPU."""
+    o = argparse.Namespace(
+        epochs=20 if opts.smoke else 40, compile=opts.compile, tf32=False, loss_s="precond",
+        thermal_kw={k: v for k, v in THERMAL.items() if k != "noise_sigma"})
+    if (out / "training_log.json").is_file():
+        (out / "training_log.json").unlink()  # own log of an unfinished run
+    res = R.Scaling().run(dict(kind=kind, scale=scale), o, out)
+    if res["status"] != "ok":
+        print(f"{kind} at scale {scale}: {res['status']}", flush=True)
+    return res
+
+
 def job_timing_training(out, opts):
     """Training time per epoch of every main model, one at a time on an idle machine; the
     times of the training jobs themselves are inflated by the jobs running next to them."""
@@ -854,6 +869,9 @@ def all_jobs():
     for case in ("aluminium", "team"):
         add(f"timing_{case}", "E8", "timing", job_timing, [f"{case}_full_s0"], case=case)
     add("timing_training", "E8", "timing", job_timing_training)
+    for kind in ("em", "thermal"):
+        for scale in R.SCALES:
+            add(f"scaling_{kind}_x{scale}", "E11", "timing", job_scaling, kind=kind, scale=scale)
     return J
 
 
@@ -863,7 +881,7 @@ SMOKE_JOBS = ["aluminium_full_s0", "aluminium_l2_s0", "aluminium_oldloss_s0", "t
               "transfer_team_s0", "param_map", "old_models", "timing_aluminium", "timing_training",
               "param_onemesh_s0", "em_onemesh_s0", "param_mixed_s0", "em_mixed_s0",
               "team_multimesh_s0", "swap_param_s0", "points_onemesh_s0", "points_mixed_s0",
-              "swap_mixed_s0", "timing_followup"]
+              "swap_mixed_s0", "timing_followup", "scaling_em_x1.0", "scaling_thermal_x1.0"]
 
 
 def stamp():
@@ -886,7 +904,7 @@ def select(opts):
     return jobs
 
 
-EXPERIMENTS = [f"E{k}" for k in range(1, 11)]
+EXPERIMENTS = [f"E{k}" for k in range(1, 12)]
 
 
 def child_command(name, opts):
@@ -1256,7 +1274,7 @@ def main(argv=None):
     ap.add_argument("command", choices=["smoke", "all", "run", "gate", "status", "list", "summary", "job"])
     ap.add_argument("name", nargs="?", help="job: the job to run in this process")
     ap.add_argument("--workers", type=int, default=3, help="jobs at once (default 3; timing always 1)")
-    ap.add_argument("--only", nargs="+", help="experiments (E1 ... E8) or parts of job names")
+    ap.add_argument("--only", nargs="+", help="experiments (E1 ... E11) or parts of job names")
     ap.add_argument("--loss", choices=["energy", "l2"], default="energy",
                     help="thermal loss of the recipe; l2 writes to results/final_l2")
     ap.add_argument("--ignore-gate", action="store_true", help="all: continue although E1 failed")
