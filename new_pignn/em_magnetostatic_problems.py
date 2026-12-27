@@ -99,9 +99,11 @@ class GenericMagnetostaticProblem:
         problem.A_star = self.A_star
         problem.refresh_derived_quantities()
 
-        # Create material fields (mu_r at each node) based on material subdomain
+        # Graph inputs, encoded as in GenericEddyCurrentProblem: material code and log10(mu_r).
+        # A raw mu_r of 100 swamps the position inputs of the workpiece nodes in the encoder.
         n_nodes = temp_data.pos.shape[0]
-        mu_r_field = np.ones(n_nodes, dtype=np.float64)  # Default to air (mu_r = 1)
+        material_code_field = np.zeros(n_nodes, dtype=np.float64)  # Default to air
+        mu_r_field = np.zeros(n_nodes, dtype=np.float64)  # Default to air (log10(1) = 0)
         current_density = np.zeros(n_nodes, dtype=np.float64)
 
         # Calculate current density in the coil: J = N * I / A_coil
@@ -109,7 +111,11 @@ class GenericMagnetostaticProblem:
         Js_phi = problem.N_turns * problem.I_coil / Acoil
         Js_phi = Js_phi / problem.J_star  # Normalize current density
 
-        # Material property mapping (mu_r values)
+        material_encode = {
+            "mat_workpiece": 2,
+            "mat_air": 0,
+            "mat_coil": 1,
+        }
         mu_r_map = {
             "mat_workpiece": problem.mu_r_workpiece,
             "mat_air": problem.mu_r_air,
@@ -127,16 +133,15 @@ class GenericMagnetostaticProblem:
             for v in vertices:
                 node_idx = v.nr - 1 if hasattr(v, "nr") else int(v) - 1
                 if 0 <= node_idx < n_nodes:
-                    # Assign mu_r based on material region
-                    if mat_name in mu_r_map:
-                        mu_r_field[node_idx] = mu_r_map[mat_name]
+                    material_code_field[node_idx] = material_encode[mat_name]
+                    mu_r_field[node_idx] = np.log10(mu_r_map[mat_name])
 
                     # Assign current density (only in coil)
                     if mat_name == "mat_coil":
                         current_density[node_idx] = Js_phi
 
-        problem.material_field = mu_r_field
-
+        problem.material_field = material_code_field
+        problem.mu_r_field = mu_r_field
         problem.current_density_field = current_density
 
         return problem

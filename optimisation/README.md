@@ -106,11 +106,12 @@ of one frequency on the mesh of another, `points_*` maps the errors over 2-5.5 k
 E11 repeats the `scaling` study of `run_revision.py` (time and memory against mesh size) with the losses
 of the final recipe. Above 12,000 unknowns (`precond_dense_limit`) both preconditioned losses replace
 the dense inverse on the GPU by a sparse factorisation on the CPU: same loss, same gradient. The thermal
-jobs time 20 epochs, because the first epochs of a run are faster than the later ones.
+jobs time 20 epochs. Below about 6,000 nodes the times still differ between sessions (up to 1.7 times).
 
 Paper figures and tables: `verification_plots/final_source_response.py`, `final_figures.py` and
 `final_tables.py` read the summaries of these runs; `final_extra_eval.py` evaluates the saved models once
-for the skin-layer figure and the Joule-source errors of the loss comparison (`results/final/extra`).
+for the skin-layer figure and the Joule-source errors of the loss comparison, and compares FEM on the
+meshes of the current-frequency study with a finer mesh (`results/final/extra`).
 
 `all` stops after E1 if the thermal model does not follow its source (`--ignore-gate` continues).
 Needs `results/revision/gate/{aluminium,team}_precond_cosine_s{0,1,2}` and

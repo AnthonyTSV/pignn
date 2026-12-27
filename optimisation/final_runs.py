@@ -743,7 +743,7 @@ def job_scaling(out, opts, kind, scale):
     inverse on the GPU, above that a sparse factorisation on the CPU."""
     o = argparse.Namespace(
         epochs=20 if opts.smoke else 40, compile=opts.compile, tf32=False, loss_s="precond",
-        thermal_epochs=3 if opts.smoke else 20,  # the first epochs of a run are faster
+        thermal_epochs=3 if opts.smoke else 20,  # few epochs give a scattered median
         thermal_kw={k: v for k, v in THERMAL.items() if k != "noise_sigma"})
     if (out / "training_log.json").is_file():
         (out / "training_log.json").unlink()  # own log of an unfinished run
