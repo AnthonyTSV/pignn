@@ -105,7 +105,8 @@ of one frequency on the mesh of another, `points_*` maps the errors over 2-5.5 k
 
 E11 repeats the `scaling` study of `run_revision.py` (time and memory against mesh size) with the losses
 of the final recipe. Above 12,000 unknowns (`precond_dense_limit`) both preconditioned losses replace
-the dense inverse on the GPU by a sparse factorisation on the CPU: same loss, same gradient.
+the dense inverse on the GPU by a sparse factorisation on the CPU: same loss, same gradient. The thermal
+jobs time 20 epochs, because the first epochs of a run are faster than the later ones.
 
 Paper figures and tables: `verification_plots/final_source_response.py`, `final_figures.py` and
 `final_tables.py` read the summaries of these runs; `final_extra_eval.py` evaluates the saved models once

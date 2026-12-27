@@ -605,8 +605,8 @@ class Scaling(Experiment):
             with quiet():
                 FEMSolver(mesh, order=1, problem=prob).solve_transient_problem(prob)
             res["fem_solve_s"] = time.time() - t0
-            cfg = thermal_config(out, o, epochs=max(3, o.epochs // 10), verify_fast_path=False,
-                                 **getattr(o, "thermal_kw", {}))
+            cfg = thermal_config(out, o, epochs=getattr(o, "thermal_epochs", max(3, o.epochs // 10)),
+                                 verify_fast_path=False, **getattr(o, "thermal_kw", {}))
             make = lambda: PIMGNTrainer([prob], cfg)
             infer = lambda tr: tr.rollout(problem_idx=0)
             warm_inf, reps_inf = 1, 3

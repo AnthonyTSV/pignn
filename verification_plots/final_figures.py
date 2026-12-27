@@ -169,6 +169,10 @@ def scaling(out):
     axes[2].set_yticks([0.5, 1, 2, 4, 8, 16], ["0.5", "1", "2", "4", "8", "16"])
     axes[2].set_ylim(0.35, 16)
     axes[2].legend(loc="upper left", frameon=False)
+    if done:  # the losses use a dense inverse up to 12,000 unknowns, a sparse factorisation above
+        axes[2].axvline(14500, ymax=0.8, color=INK, lw=0.8, ls=":")
+        for x, ha, text in ((13400, "right", "dense"), (15700, "left", "sparse")):
+            axes[2].text(x, 0.42, text, ha=ha, color=INK, fontsize=8)
     fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncols=3, frameon=False)
     if not done:
         fig.suptitle("PROVISIONAL: the orange training curves are of the earlier losses. Run E11.",

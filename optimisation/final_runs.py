@@ -695,6 +695,7 @@ def job_timing(out, opts, case):
     em_tr = em_model(em, em_ckpt(case, 0), out)
     th_tr = thermal_model(thermal_problem(case), thermal_ckpt(case, 0), out)
     th_tr.config["verify_fast_path"] = False  # a check, not part of a prediction
+    th_tr.use_physics_loss = False  # a new source would also rebuild the training loss
 
     res = dict(case=case, gpu=R.gpu_name(), n_nodes=n, repeats=repeats)
     res["fem_em_s"], A = measure(lambda: fem_A(em))
@@ -742,6 +743,7 @@ def job_scaling(out, opts, kind, scale):
     inverse on the GPU, above that a sparse factorisation on the CPU."""
     o = argparse.Namespace(
         epochs=20 if opts.smoke else 40, compile=opts.compile, tf32=False, loss_s="precond",
+        thermal_epochs=3 if opts.smoke else 20,  # the first epochs of a run are faster
         thermal_kw={k: v for k, v in THERMAL.items() if k != "noise_sigma"})
     if (out / "training_log.json").is_file():
         (out / "training_log.json").unlink()  # own log of an unfinished run
